@@ -9,6 +9,13 @@ document for what counts as breaking inside `0.x`.
 
 ## [Unreleased]
 
+### Fixed
+
+- README: the envelope's `payload_type` field is 4 bytes on the wire (bincode
+  writes an enum as a `u32` variant index), not 1. The documented sizes are now
+  the measured 5,403 bytes (empty payload) and 5,659 bytes (256-byte payload),
+  up from about 5,400 and 5,656. Docs only; no code or wire change.
+
 ## [0.2.2]
 
 ### Added

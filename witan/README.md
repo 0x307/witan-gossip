@@ -844,7 +844,7 @@ The KEM seed layout: `[0..32]` = X25519 static secret, `[32..96]` = ML-KEM-768 s
 
 ## Message Types
 
-The `PayloadType` enum discriminates gossip message payloads. The `u8` value is included in the `message_id` computation and the envelope wire format.
+The `PayloadType` enum discriminates gossip message payloads. The `u8` value is hashed into the `message_id` and the signing input as one byte. In the bincode envelope the field is written as bincode's enum variant index, a little-endian `u32` (4 bytes).
 
 | Value | Variant | Description |
 |-------|---------|-------------|
@@ -871,7 +871,7 @@ GossipEnvelope (bincode):
 │ message_id       : [u8; 32]   (32 bytes)  — SHA-256 hash        │
 │ sender_node_id   : String     (variable)  — 64-char hex         │
 │ sender_public_key: Vec<u8>    (1952 bytes)— ML-DSA-65 pub key   │
-│ payload_type     : PayloadType (1 byte)   — u8 discriminant     │
+│ payload_type     : PayloadType (4 bytes)  — u32 variant index   │
 │ payload          : Vec<u8>    (variable)  — raw app bytes       │
 │ signature        : Vec<u8>    (3309 bytes)— ML-DSA-65 signature │
 │ timestamp_unix_ms: u64        (8 bytes)   — Unix ms timestamp   │
@@ -879,9 +879,11 @@ GossipEnvelope (bincode):
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**Minimum envelope size** (empty payload): `1 + 32 + (8+64) + (8+1952) + 1 + (8+0) + (8+3309) + 8 + 1 ≈ 5,400 bytes`
+**Minimum envelope size** (empty payload): `1 + 32 + (8+64) + (8+1952) + 4 + (8+0) + (8+3309) + 8 + 1 = 5,403 bytes`
 
-**Typical envelope size** (256-byte payload): `≈ 5,656 bytes`
+**Typical envelope size** (256-byte payload): `5,659 bytes`
+
+Both figures are measured, not only summed: `gossip_encode_envelope` from the published 0.2.2 crate returns 5,403 bytes for an empty payload and 5,659 for 256 bytes. The overhead is a flat 5,403 bytes per envelope, of which the ML-DSA-65 public key and signature are 5,261.
 
 ### message_id Computation
 
