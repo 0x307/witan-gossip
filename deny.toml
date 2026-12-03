@@ -31,6 +31,13 @@ ignore = [
     # Tracked as its own decision: evaluate bincode 2.x vs. a hand-rolled encoder,
     # with wire compatibility and a version bump planned explicitly.
     "RUSTSEC-2025-0141",
+    # RUSTSEC-2026-0620: curve25519-dalek AVX-512 backend scalar multiplication bug.
+    # Reached only through pqc-kem 0.2 -> x25519-dalek 2.0, and the advisory states that
+    # the x-only multiplication x25519-dalek uses is unaffected; only Edwards/Ristretto
+    # scalar multiplication is. On 4.1.x the backend is also reachable only from a nightly
+    # build. The patched line (>= 5.1.0) is outside x25519-dalek 2.0's range, so this
+    # clears when witan moves to a pqc-kem that depends on it.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
