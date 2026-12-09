@@ -311,10 +311,7 @@ fn main() {
                             &mut passed,
                         );
                         // Feed the ACK back to the global engine (client side)
-                        match gossip_process_handshake_bytes("test-peer-15:9000", &ack_bytes) {
-                            Ok(_) => {} // finish bytes sent
-                            Err(_) => {} // ok — we won't complete this handshake
-                        }
+                        let _ = gossip_process_handshake_bytes("test-peer-15:9000", &ack_bytes);
                     } else {
                         fail(16, "server returned empty ACK bytes", &mut failed);
                     }

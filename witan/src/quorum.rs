@@ -29,7 +29,7 @@ impl QuorumTracker {
     pub fn record_ack(&mut self, message_id: &[u8; 32], peer_addr: &str) {
         self.acks
             .entry(*message_id)
-            .or_insert_with(HashSet::new)
+            .or_default()
             .insert(peer_addr.to_string());
     }
 

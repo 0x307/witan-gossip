@@ -254,6 +254,11 @@ impl GossipEngine {
 
         match verify_envelope(&envelope, &self.config, now_ms) {
             Ok(true) => {
+                if self.dedup.is_duplicate(&envelope.message_id, now_ms) {
+                    self.stats.messages_deduplicated += 1;
+                } else {
+                    self.dedup.insert(envelope.message_id, now_ms);
+                }
                 self.stats.messages_received += 1;
                 Ok(true)
             }

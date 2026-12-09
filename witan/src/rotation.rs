@@ -72,8 +72,8 @@ const COMMITMENT_TAG: &[u8] = b"WITAN_NEXT_KEY_COMMITMENT_V1";
 /// ML-DSA-65 public key length in bytes.
 const SIG_PK_LEN: usize = 1952;
 
-/// Hybrid KEM public key length in bytes (X25519 32 + ML-KEM-768 1184).
-const KEM_PK_LEN: usize = 32 + 1184;
+/// Pure FIPS 203 ML-KEM-768 public key length in bytes.
+const KEM_PK_LEN: usize = 1184;
 
 /// Current lineage/rotation encoding version.
 const LINEAGE_VERSION: u8 = 1;
@@ -121,7 +121,7 @@ pub struct KeyRotation {
     /// Digest of the state this record replaces.
     pub prev_state_digest: [u8; 32],
 
-    /// New hybrid KEM public key, canonical bytes (X25519 || ML-KEM-768).
+    /// New pure ML-KEM-768 public key, canonical bytes (1184 bytes).
     pub new_kem_public_key: Vec<u8>,
 
     /// New ML-DSA-65 public key. 1952 bytes.
@@ -281,7 +281,7 @@ impl KeyLineage {
         &self.current.sig_public_key
     }
 
-    /// Current hybrid KEM public key, canonical bytes (X25519 || ML-KEM-768).
+    /// Current pure ML-KEM-768 public key, canonical bytes (1184 bytes).
     pub fn current_kem_public_key(&self) -> &[u8] {
         &self.current.kem_public_key
     }

@@ -1,6 +1,6 @@
 //! PQC 4-message handshake state machine.
 //!
-//! Implements the X25519 + ML-KEM-768 + ML-DSA-65 handshake protocol.
+//! Implements the pure FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65 handshake protocol.
 //!
 //! ## Protocol Flow
 //! ```text
@@ -14,8 +14,7 @@
 
 use std::collections::HashMap;
 
-use pqc_kem::fips203::HybridKemKeypair;
-use pqc_kem::types::HybridKemCiphertext;
+use crate::kem::{MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey};
 use rand::rngs::OsRng;
 
 use crate::error::GossipError;
@@ -235,10 +234,7 @@ impl HandshakeManager {
             .map_err(|e| GossipError::CryptoError(format!("getrandom failed: {e}")))?;
 
         // Get KEM public key as JSON
-        let kem_pk = identity.kem_keypair.public_key();
-        let kem_pk_json = kem_pk
-            .to_json()
-            .map_err(|e| GossipError::CryptoError(format!("KEM pk to_json: {e}")))?;
+        let kem_pk_json = identity.kem_keypair.public_key().to_json()?;
 
         // Get SIG public key bytes
         let sig_pk_bytes = identity.sig_public_key_bytes();
@@ -248,7 +244,7 @@ impl HandshakeManager {
             version: 1,
             client_nonce: probe.client_nonce,
             server_nonce,
-            hybrid_kem_public_key_json: kem_pk_json,
+            kem_public_key_json: kem_pk_json,
             ml_dsa_65_public_key: sig_pk_bytes,
             server_node_id: identity.node_id.clone(),
             timestamp_unix_ms: now_ms,
@@ -333,24 +329,16 @@ impl HandshakeManager {
             return Err(GossipError::HandshakeError("nonce mismatch".to_string()));
         }
 
-        // Parse server's KEM public key
-        let server_kem_pk = pqc_kem::types::HybridPublicKey::from_json(&ack.hybrid_kem_public_key_json)
-            .map_err(|e| GossipError::CryptoError(format!("KEM pk from_json: {e}")))?;
+        // Parse server's pure ML-KEM-768 public key
+        let server_kem_pk = MlKem768PublicKey::from_json(&ack.kem_public_key_json)?;
 
         // Encapsulate: generates (ciphertext, shared_secret)
         let mut rng = OsRng;
-        let (ciphertext, shared_secret) = HybridKemKeypair::encapsulate_to(&mut rng, &server_kem_pk)
-            .map_err(|e| GossipError::CryptoError(format!("KEM encapsulate failed: {e}")))?;
-
-        // Get shared secret as 32 bytes
-        let shared_secret_32b = shared_secret
-            .as_32_bytes()
-            .map_err(|e| GossipError::CryptoError(format!("shared secret not 32 bytes: {e}")))?;
+        let (ciphertext, shared_secret) = MlKem768Keypair::encapsulate_to(&mut rng, &server_kem_pk)?;
+        let shared_secret_32b = *shared_secret;
 
         // Serialize ciphertext to JSON (for wire)
-        let ciphertext_json = ciphertext
-            .to_json()
-            .map_err(|e| GossipError::CryptoError(format!("ciphertext to_json: {e}")))?;
+        let ciphertext_json = ciphertext.to_json()?;
 
         // Serialize ciphertext to bytes (for session ID derivation)
         let kem_ciphertext_bytes = bincode::serialize(&ciphertext)
@@ -452,19 +440,12 @@ impl HandshakeManager {
                 }
             };
 
-        // Parse KEM ciphertext from JSON
-        let ciphertext = HybridKemCiphertext::from_json(&finish.kem_ciphertext_json)
-            .map_err(|e| GossipError::CryptoError(format!("ciphertext from_json: {e}")))?;
+        // Parse pure ML-KEM-768 ciphertext from JSON
+        let ciphertext = MlKem768Ciphertext::from_json(&finish.kem_ciphertext_json)?;
 
         // Decapsulate: recover shared secret
-        let shared_secret = identity
-            .kem_keypair
-            .decapsulate(&ciphertext)
-            .map_err(|e| GossipError::CryptoError(format!("KEM decapsulate failed: {e}")))?;
-
-        let shared_secret_32b = shared_secret
-            .as_32_bytes()
-            .map_err(|e| GossipError::CryptoError(format!("shared secret not 32 bytes: {e}")))?;
+        let shared_secret = identity.kem_keypair.decapsulate(&ciphertext)?;
+        let shared_secret_32b = *shared_secret;
 
         // Serialize ciphertext to bytes for session ID derivation
         let kem_ciphertext_bytes = bincode::serialize(&ciphertext)

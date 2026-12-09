@@ -13,16 +13,14 @@ use witan::GossipConfig;
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
-/// Seeds for test identity `n`: (kem_seed 96 bytes, sig_seed 32 bytes).
+/// Pure-PQC seeds for test identity `n`: (kem_seed 64 bytes ML-KEM-768, sig_seed 32 bytes ML-DSA-65).
 fn seeds(n: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut kem = vec![n; 32];
-    kem.extend(vec![n.wrapping_add(100); 64]);
-    (kem, vec![n.wrapping_add(200); 32])
+    (vec![n.wrapping_add(100); 64], vec![n.wrapping_add(200); 32])
 }
 
 fn ident(n: u8) -> NodeIdentity {
     let (kem, sig) = seeds(n);
-    NodeIdentity::from_seeds(&kem[..32], &kem[32..], &sig, &format!("epoch-{n}")).unwrap()
+    NodeIdentity::from_seeds(&kem, &sig, &format!("epoch-{n}")).unwrap()
 }
 
 fn lineage_of(id: &NodeIdentity) -> KeyLineage {
@@ -51,7 +49,7 @@ fn inception_id_is_the_identity_id() {
     assert_eq!(l.node_id(), id.node_id);
     assert_eq!(l.sequence(), 0);
     assert_eq!(l.current_sig_public_key(), &id.sig_public_key_bytes()[..]);
-    assert_eq!(l.current_kem_public_key().len(), 32 + 1184);
+    assert_eq!(l.current_kem_public_key().len(), 1184);
     assert!(l.previous_sig_public_key().is_none());
 }
 
@@ -274,11 +272,11 @@ fn sha256_hex(b: &[u8]) -> String {
 
 #[test]
 fn golden_envelope_encoding_is_unchanged() {
-    // Identical bytes are produced by the published witan 0.2.1.
+    // Pure-PQC witan 0.3.0 golden vector (1184-byte ML-KEM-768 + 1952-byte ML-DSA-65; X25519 removed).
     let env = build_envelope(PayloadType::FinalityVote, b"golden", &ident(1), 8, T).unwrap();
     assert_eq!(
         sha256_hex(&encode_envelope(&env).unwrap()),
-        "e8598e08f60dea93d02ed98951f76aa2b23adedcb8231135ac013989f61924a8"
+        "2540a8502301aff21c82af0af0336ee4e50991af3f17320aed187b666134da34"
     );
 }
 
@@ -288,7 +286,10 @@ fn golden_lineage_encoding_is_unchanged() {
     let mut l = lineage_of(&ident(1));
     l.rotate(&ident(1), &ident(2), Some(key_commitment_for_seed(&sig3).unwrap()), T).unwrap();
     l.recover(&ident(3), None, T + 1).unwrap();
-    assert_eq!(sha256_hex(&l.encode().unwrap()), "73ccde1cd58aea39b90aa472bbd37a58368ad2ec63d9667a345339301dd88fe8");
+    assert_eq!(
+        sha256_hex(&l.encode().unwrap()),
+        "486f87412cea07811fb4d81ce6907ae0a954c58d09f4118b1c6fc775bfbb5a1a"
+    );
 }
 
 // ── Global API ────────────────────────────────────────────────────────────────

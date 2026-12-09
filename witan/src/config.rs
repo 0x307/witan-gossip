@@ -14,7 +14,7 @@ pub struct GossipConfig {
     pub node_id: Option<String>,
 
     /// Optional KEM seed as hex string.
-    /// Must be 96 bytes (192 hex chars): 32 x25519 + 64 mlkem secret.
+    /// Must be 64 bytes (128 hex chars): pure FIPS 203 ML-KEM-768 `[d || z]` seed.
     /// If None, generates fresh ephemeral keypair.
     pub kem_seed_hex: Option<String>,
 
@@ -58,7 +58,7 @@ pub struct GossipConfig {
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub node_id_override: Option<String>,
-    pub kem_seed: Option<Vec<u8>>,   // decoded from hex, 96 bytes
+    pub kem_seed: Option<Vec<u8>>,   // decoded from hex, 64 bytes (ML-KEM-768)
     pub sig_seed: Option<Vec<u8>>,   // decoded from hex, 32 bytes
     pub key_epoch: String,
     pub mesh_n: u8,
@@ -85,9 +85,9 @@ impl GossipConfig {
         let kem_seed = if let Some(hex_str) = self.kem_seed_hex {
             let bytes = hex::decode(&hex_str)
                 .map_err(|e| GossipError::ConfigError(format!("kem_seed_hex decode error: {e}")))?;
-            if bytes.len() != 96 {
+            if bytes.len() != 64 {
                 return Err(GossipError::ConfigError(format!(
-                    "kem_seed_hex must be 96 bytes (192 hex chars), got {} bytes",
+                    "kem_seed_hex must be 64 bytes (128 hex chars), got {} bytes",
                     bytes.len()
                 )));
             }

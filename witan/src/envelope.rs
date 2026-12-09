@@ -98,9 +98,8 @@ pub fn verify_envelope(
         ));
     }
 
-    // Replay protection
-    let age_ms = now_ms.saturating_sub(env.timestamp_unix_ms);
-    if age_ms > config.replay_window_ms {
+    // Replay protection (both stale AND future-dated timestamps outside +-replay_window_ms)
+    if now_ms.abs_diff(env.timestamp_unix_ms) > config.replay_window_ms {
         return Err(GossipError::ReplayDetected);
     }
 

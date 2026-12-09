@@ -33,6 +33,11 @@
 //! - [`session`] — SessionStore and session ID derivation
 //! - [`types`] — All domain types (GossipEnvelope, PayloadType, etc.)
 
+#![cfg_attr(
+    not(all(target_arch = "wasm32", any(feature = "component", feature = "wasi-abi"))),
+    forbid(unsafe_code)
+)]
+
 /// WASM Component Model export layer (`wasm32-wasip2`).
 ///
 /// Behind the default-on `component` feature. Depending on this crate as a
@@ -60,8 +65,10 @@ pub mod error;
 pub mod gossip;
 pub mod handshake;
 pub mod identity;
+pub mod kem;
 pub mod quorum;
 pub mod rotation;
+pub mod secure;
 pub mod session;
 pub mod types;
 

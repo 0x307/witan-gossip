@@ -62,14 +62,13 @@ fn test_node_identity_generate() {
 
 #[test]
 fn test_node_identity_from_seeds() {
-    // Fixed seeds: 32 bytes x25519, 64 bytes mlkem, 32 bytes sig
-    let x25519_seed = [0x01u8; 32];
+    // Fixed pure-PQC seeds: 64 bytes ML-KEM-768, 32 bytes ML-DSA-65
     let mlkem_seed = [0x02u8; 64];
     let sig_seed = [0x03u8; 32];
 
-    let id1 = NodeIdentity::from_seeds(&x25519_seed, &mlkem_seed, &sig_seed, "test")
+    let id1 = NodeIdentity::from_seeds(&mlkem_seed, &sig_seed, "test")
         .expect("from_seeds #1 failed");
-    let id2 = NodeIdentity::from_seeds(&x25519_seed, &mlkem_seed, &sig_seed, "test")
+    let id2 = NodeIdentity::from_seeds(&mlkem_seed, &sig_seed, "test")
         .expect("from_seeds #2 failed");
 
     // Deterministic: same seeds → same node_id

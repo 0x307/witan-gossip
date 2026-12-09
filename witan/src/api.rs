@@ -87,10 +87,7 @@ pub fn gossip_init(config_json: &str) -> Result<(), GossipError> {
     let identity = if let (Some(kem_seed), Some(sig_seed)) =
         (&resolved.kem_seed, &resolved.sig_seed)
     {
-        // Restore from seeds: kem_seed = 96 bytes (32 x25519 + 64 mlkem)
-        let x25519_seed = &kem_seed[..32];
-        let mlkem_seed = &kem_seed[32..96];
-        NodeIdentity::from_seeds(x25519_seed, mlkem_seed, sig_seed, &resolved.key_epoch)?
+        NodeIdentity::from_seeds(kem_seed, sig_seed, &resolved.key_epoch)?
     } else {
         NodeIdentity::generate(&resolved.key_epoch)?
     };
@@ -119,7 +116,7 @@ pub fn gossip_init_with_lineage(config_json: &str, lineage_bytes: &[u8]) -> Resu
         ));
     };
     let mut identity =
-        NodeIdentity::from_seeds(&kem_seed[..32], &kem_seed[32..96], sig_seed, &resolved.key_epoch)?;
+        NodeIdentity::from_seeds(kem_seed, sig_seed, &resolved.key_epoch)?;
 
     let lineage = KeyLineage::decode(lineage_bytes)?;
     if identity.sig_public_key_bytes() != lineage.current_sig_public_key()
@@ -283,7 +280,7 @@ pub fn gossip_rotate_keys() -> Result<String, GossipError> {
     })
 }
 
-/// Rotate to the keys `kem_seed` (96 bytes) and `sig_seed` (32 bytes) produce,
+/// Rotate to the keys `kem_seed` (64 bytes) and `sig_seed` (32 bytes) produce,
 /// keeping this node's id. Returns the updated encoded lineage, which the host
 /// must persist (it is needed to restart, see [`gossip_init_with_lineage`])
 /// and distribute to peers that pin this node.
@@ -382,9 +379,9 @@ fn identity_from_seed_bytes(
     sig_seed: &[u8],
     key_epoch: &str,
 ) -> Result<NodeIdentity, GossipError> {
-    if kem_seed.len() != 96 {
+    if kem_seed.len() != 64 {
         return Err(GossipError::InvalidInput(format!(
-            "kem_seed must be 96 bytes, got {}",
+            "kem_seed must be 64 bytes, got {}",
             kem_seed.len()
         )));
     }
@@ -394,7 +391,7 @@ fn identity_from_seed_bytes(
             sig_seed.len()
         )));
     }
-    NodeIdentity::from_seeds(&kem_seed[..32], &kem_seed[32..], sig_seed, key_epoch)
+    NodeIdentity::from_seeds(kem_seed, sig_seed, key_epoch)
 }
 
 fn parse_commitment(c: Option<&[u8]>) -> Result<Option<[u8; 32]>, GossipError> {
