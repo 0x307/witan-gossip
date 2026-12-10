@@ -15,7 +15,7 @@ document for what counts as breaking inside `0.x`.
 - `verify_envelope` now rejects future-dated timestamps outside `±replay_window_ms`, and `GossipEngine::verify_envelope_bytes` records verified `message_id`s in the deduplication cache.
 
 ### Added
-- **Unified `witan::secure` Application-Security Pipeline** (absorbing `aethel-secure-gossip`): `SecureFrame` (signed `timestamp`, `ttl`, `sender`, `boot_id`, `seq`, `key_epoch`, `credential_digest`), `SecureNode`, `AdmissionPolicy`, sliding `(sender, boot_id)` sequence replay defense, bounded LRU+TTL seen-cache, `AckBody` BFT `QuorumTracker`, and age-free `HistoricalVerifier` (`AsOfQuery`) for archived stream verification.
+- **Unified `witan::secure` Application-Security Pipeline**: `SecureFrame` (signed `timestamp`, `ttl`, `sender`, `boot_id`, `seq`, `key_epoch`, `credential_digest`), `SecureNode`, `AdmissionPolicy`, sliding `(sender, boot_id)` sequence replay defense, bounded LRU+TTL seen-cache, `AckBody` BFT `QuorumTracker`, and age-free `HistoricalVerifier` (`AsOfQuery`) for archived stream verification.
 
 ### Fixed
 

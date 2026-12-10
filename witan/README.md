@@ -23,7 +23,7 @@ post-quantum public key and an ML-DSA-65 signature over its own contents, so **a
 through any transport — including an untrusted relay or a public broker — can independently verify
 who sent a message and when**, without re-establishing trust at every hop. Pair that with:
 
-- **Post-quantum by default, not bolted on** — ML-KEM-768 + X25519 hybrid KEM (FIPS 203) and
+- **Post-quantum by default, not bolted on** — ML-KEM-768 (FIPS 203) and
   ML-DSA-65 (FIPS 204) are the baseline, with no classical-only code path to accidentally ship.
 - **WASM Component Model portability** — one auditable crypto core, embeddable in Rust, Go, Python,
   or behind a gRPC boundary, with no per-language PQC re-implementation risk.
@@ -52,7 +52,7 @@ split the way they are.
 
 Classical gossip protocols used in blockchain networks rely on ECDH/ECDSA key exchange and signatures, which are vulnerable to Harvest-Now-Decrypt-Later (HNDL) attacks by quantum adversaries. `witan` replaces these with:
 
-- **ML-KEM-768 + X25519 hybrid KEM** (NIST FIPS 203) for session key establishment
+- **ML-KEM-768** (NIST FIPS 203) for session key establishment
 - **ML-DSA-65** (NIST FIPS 204) for message authentication and identity binding
 
 The component is compiled to `wasm32-wasip2` and embedded in the blockchain host process. The **host owns transport** (QUIC/TCP/WebTransport, or a message broker such as NATS); the **component owns all cryptographic and protocol logic**. This separation means the PQC gossip layer can be upgraded independently of the transport layer.
@@ -108,7 +108,7 @@ honest list of the risks this abstraction introduces.
 │  │                                     │  │  Quorum    │  │     │   │
 │  │  ┌──────────────────────────────┐   │  │  Tracker   │  │     │   │
 │  │  │       NodeIdentity           │   │  └────────────┘  │     │   │
-│  │  │  kem_keypair: HybridKem      │   │  ┌────────────┐  │     │   │
+│  │  │  kem_keypair: MlKem768       │   │  ┌────────────┐  │     │   │
 │  │  │  sig_keypair: MlDsa65        │   │  │  Session   │  │     │   │
 │  │  └──────────────────────────────┘   │  │  Store     │  │     │   │
 │  │                                     │  └────────────┘  │     │   │
@@ -118,7 +118,7 @@ honest list of the risks this abstraction introduces.
 │  ┌─────────────────────────────────────────────────────────────┐    │
 │  │              PQC Cryptography Libraries                     │    │
 │  │                                                             │    │
-│  │   pqc-kem  (X25519 + ML-KEM-768 hybrid, FIPS 203)           │    │
+│  │   ml-kem   (ML-KEM-768, FIPS 203)                           │    │
 │  │   pqc-sig  (ML-DSA-65, FIPS 204)                            │    │
 │  └─────────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────────┘
@@ -153,13 +153,13 @@ Client                                              Server
   │   magic: WITAN_GOSSIP_HANDSHAKE_ACK_V1             │
   │   client_nonce: echo                               │
   │   server_nonce: [u8; 32]                           │
-  │   hybrid_kem_public_key_json: HybridPublicKey      │
+  │   kem_public_key_json: MlKem768PublicKey           │
   │   ml_dsa_65_public_key: [u8; 1952]                 │
   │   server_node_id: hex(SHA-256(kem_pk || sig_pk))   │
   │                                                    │
   │──[3] HandshakeFinish ─────────────────────────────►│
   │   magic: WITAN_GOSSIP_HANDSHAKE_FINISH_V1          │
-  │   kem_ciphertext_json: HybridKemCiphertext         │
+  │   kem_ciphertext_json: MlKem768Ciphertext          │
   │   client_ml_dsa_65_public_key: [u8; 1952]          │
   │   client_node_id: hex(SHA-256(kem_pk || sig_pk))   │
   │                                                    │
@@ -181,7 +181,7 @@ Client                                              Server
 
 | Role | Algorithm | Standard | Key/Output Size |
 |------|-----------|----------|-----------------|
-| Key Encapsulation | X25519 + ML-KEM-768 hybrid | NIST FIPS 203 | PK: 1184 B (ML-KEM) + 32 B (X25519); CT: ~1088 B + 32 B |
+| Key Encapsulation | ML-KEM-768 | NIST FIPS 203 | PK: 1184 B; CT: 1088 B |
 | Digital Signature | ML-DSA-65 (Dilithium3) | NIST FIPS 204 | PK: 1952 B; SK: 4000 B; Sig: 3309 B |
 | Session ID Derivation | HKDF-SHA256 | RFC 5869 | 32-byte output |
 | Server MAC | HMAC-SHA256 | RFC 2104 | 32-byte output |
@@ -191,10 +191,10 @@ Client                                              Server
 
 ### What each algorithm provides
 
-**ML-KEM-768 + X25519 Hybrid KEM (FIPS 203)**
+**ML-KEM-768 (FIPS 203)**
 - Establishes a shared secret between two nodes during the handshake
-- The hybrid construction provides security if *either* X25519 or ML-KEM-768 is secure
-- Protects against both classical and quantum adversaries (harvest-now-decrypt-later resistance)
+- No classical key exchange is combined with it, so session establishment relies on ML-KEM-768 alone
+- Designed to resist harvest-now-decrypt-later
 - The shared secret is used as HKDF input material for session ID derivation
 
 **ML-DSA-65 (FIPS 204)**
@@ -205,7 +205,7 @@ Client                                              Server
 
 **HKDF-SHA256 Session ID**
 - IKM = `shared_secret_32b || client_nonce_32b || server_nonce_32b || kem_ciphertext_bytes || node_id_bytes`
-- Info = `b"pqc-kem-hybrid-v1"`
+- Info = `b"witan-ml-kem-768-v2"`
 - Output = 32 bytes → 64-char hex session ID
 - Binds the session to both parties' nonces and the KEM ciphertext, preventing session fixation
 
@@ -472,7 +472,7 @@ Get this node's public identity as a JSON object.
 ```json
 {
   "node_id": "a3f2...64-hex-chars",
-  "kem_public_key_json": "{\"x25519\":\"...\",\"mlkem\":\"...\"}",
+  "kem_public_key_json": "{\"algorithm\":\"ML-KEM-768\",\"bytes\":[...]}",
   "sig_public_key_hex": "...3904-hex-chars...",
   "key_epoch": "ephemeral-runtime"
 }
@@ -806,7 +806,7 @@ Pass a JSON object to `gossip_init`. All fields are optional; omitted fields use
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `node_id` | `string \| null` | `null` | Optional node ID override. If `null`, derived as `hex(SHA-256(kem_pk \|\| sig_pk))`. |
-| `kem_seed_hex` | `string \| null` | `null` | KEM seed as hex. Must be **192 hex chars** (96 bytes: 32 X25519 + 64 ML-KEM). If `null`, generates a fresh ephemeral keypair. |
+| `kem_seed_hex` | `string \| null` | `null` | KEM seed as hex. Must be **128 hex chars** (64 bytes). If `null`, generates a fresh ephemeral keypair. |
 | `sig_seed_hex` | `string \| null` | `null` | ML-DSA-65 seed as hex. Must be **64 hex chars** (32 bytes). If `null`, generates a fresh ephemeral keypair. |
 | `key_epoch` | `string \| null` | `"ephemeral-runtime"` | Label for the key epoch. Informational only; included in identity JSON. |
 | `mesh_n` | `u8 \| null` | `8` | Target mesh degree. Must satisfy `mesh_n_low ≤ mesh_n ≤ mesh_n_high`. |
@@ -823,7 +823,7 @@ Pass a JSON object to `gossip_init`. All fields are optional; omitted fields use
 
 - `mesh_n_low ≤ mesh_n ≤ mesh_n_high` — returns `GossipError::ConfigError` if violated
 - `0.0 ≤ quorum_fraction ≤ 1.0` — returns `GossipError::ConfigError` if out of range
-- `kem_seed_hex` must decode to exactly 96 bytes (192 hex chars)
+- `kem_seed_hex` must decode to exactly 64 bytes (128 hex chars)
 - `sig_seed_hex` must decode to exactly 32 bytes (64 hex chars)
 
 ### Deterministic Node Identity (Configured Validators)
@@ -832,13 +832,13 @@ To restore a deterministic identity across restarts, provide both seeds:
 
 ```json
 {
-  "kem_seed_hex": "0102030405...192-hex-chars...",
+  "kem_seed_hex": "0102030405...128-hex-chars...",
   "sig_seed_hex": "0102030405...64-hex-chars...",
   "key_epoch": "validator-epoch-1"
 }
 ```
 
-The KEM seed layout: `[0..32]` = X25519 static secret, `[32..96]` = ML-KEM-768 seed.
+The KEM seed is the FIPS 203 `d || z` seed (64 bytes).
 
 ---
 
@@ -920,7 +920,7 @@ The full tagged message passed to ML-DSA-65 is:
 ### Overview
 
 The handshake establishes a mutually authenticated session using:
-- **X25519 + ML-KEM-768 hybrid KEM** for shared secret establishment
+- **ML-KEM-768** for shared secret establishment
 - **ML-DSA-65** for identity binding and transcript authentication
 - **HKDF-SHA256** for session ID derivation
 - **HMAC-SHA256** for server proof-of-possession
@@ -941,7 +941,7 @@ Client (Alice)                                    Server (Bob)
                                               ack = {magic, version=1,
                                                      client_nonce (echo),
                                                      server_nonce,
-                                                     hybrid_kem_public_key_json,
+                                                     kem_public_key_json,
                                                      ml_dsa_65_public_key,
                                                      server_node_id, timestamp}
     ◄─── HandshakeAck (bincode) ────────────────────────────────
@@ -970,7 +970,7 @@ Client (Alice)                                    Server (Bob)
                                               session_id = HKDF-SHA256(
                                                   ikm=shared_secret_32b||client_nonce||
                                                       server_nonce||kem_ct_bytes||node_id,
-                                                  info=b"pqc-kem-hybrid-v1",
+                                                  info=b"witan-ml-kem-768-v2",
                                                   len=32)
                                               finish_ack = {magic, version=1,
                                                             session_id, transcript_hash,
@@ -994,10 +994,10 @@ Client (Alice)                                    Server (Bob)
 IKM  = shared_secret_32b (32 bytes)
      || client_nonce (32 bytes)
      || server_nonce (32 bytes)
-     || kem_ciphertext_bytes (variable, bincode-encoded HybridKemCiphertext)
+     || kem_ciphertext_bytes (bincode-encoded MlKem768Ciphertext)
      || node_id_bytes (64 bytes, UTF-8 hex string)
 
-HKDF-SHA256(IKM, salt=None, info=b"pqc-kem-hybrid-v1", len=32)
+HKDF-SHA256(IKM, salt=None, info=b"witan-ml-kem-768-v2", len=32)
 → session_id_bytes (32 bytes)
 → session_id = hex::encode(session_id_bytes)  // 64-char hex string
 ```
@@ -1215,7 +1215,7 @@ Opt out to get the plain library:
 
 ```toml
 [dependencies]
-witan = { version = "0.1", default-features = false }
+witan = { version = "0.3", default-features = false }
 ```
 
 You still call the full API through [`witan::*`](src/api.rs); you simply
@@ -1432,7 +1432,7 @@ The integration tests in [`witan/tests/integration_tests.rs`](tests/integration_
 
 | Threat | Mitigation |
 |--------|-----------|
-| **Quantum adversary (HNDL)** | ML-KEM-768 + X25519 hybrid KEM; ML-DSA-65 signatures |
+| **Quantum adversary (HNDL)** | ML-KEM-768; ML-DSA-65 signatures |
 | **Message forgery** | Every envelope is ML-DSA-65 signed; `sender_public_key` is embedded in the envelope |
 | **Replay attacks** | `timestamp_unix_ms` checked against ±30s window; `message_id` in dedup cache |
 | **Session fixation** | Session ID derived from both nonces + KEM ciphertext + node ID via HKDF |
@@ -1445,7 +1445,7 @@ The integration tests in [`witan/tests/integration_tests.rs`](tests/integration_
 
 ### What PQC Protects Against
 
-The hybrid KEM (X25519 + ML-KEM-768) provides **harvest-now-decrypt-later** resistance. An adversary who records encrypted handshake traffic today cannot decrypt it in the future using a quantum computer, because ML-KEM-768 is secure against Grover's and Shor's algorithms.
+ML-KEM-768 is designed to provide **harvest-now-decrypt-later** resistance. An adversary who records encrypted handshake traffic today cannot decrypt it in the future using a quantum computer, on the assumption that the Module-LWE problem stays hard.
 
 ML-DSA-65 provides **quantum-resistant authentication**. Classical ECDSA signatures can be forged by a quantum adversary with a sufficiently powerful quantum computer; ML-DSA-65 (based on the hardness of Module-LWE) cannot.
 
@@ -1468,9 +1468,7 @@ BFT quorum (`≥ 2/3` by default) ensures that a message is considered confirmed
 | Item | Size |
 |------|------|
 | ML-KEM-768 public key | 1,184 bytes |
-| ML-KEM-768 ciphertext | ~1,088 bytes |
-| X25519 public key | 32 bytes |
-| X25519 ciphertext | 32 bytes |
+| ML-KEM-768 ciphertext | 1,088 bytes |
 | ML-DSA-65 public key | 1,952 bytes |
 | ML-DSA-65 secret key | 4,000 bytes |
 | ML-DSA-65 signature | 3,309 bytes |

@@ -39,7 +39,7 @@ I/O. Every side effect that touches the network happens in the host.
 
 ## 2. What `witan` provides, alone
 
-- **Node identity** — ML-KEM-768 + X25519 hybrid keypair, ML-DSA-65 keypair, deterministic (from
+- **Node identity** — ML-KEM-768 keypair, ML-DSA-65 keypair, deterministic (from
   supplied seeds) or ephemeral.
 - **Mutual PQC handshake** — a 4-message exchange (`HandshakeProbe` → `HandshakeAck` →
   `HandshakeFinish` → `HandshakeFinishAck`) that establishes a session ID via HKDF-SHA256 and proves
@@ -99,7 +99,7 @@ it's also what makes the core small enough to audit properly.
 
 2. **A small core is an auditable core.** There is no TLS stack, no async runtime, no libp2p, no
    socket code inside the component that handles your private keys. Every dependency in the crypto
-   path is a handful of well-scoped crates (`pqc-kem`, `pqc-sig`, `sha2`, `hkdf`, `hmac`, `bincode`).
+   path is a handful of well-scoped crates (`ml-kem`, `pqc-sig`, `sha2`, `hkdf`, `hmac`, `bincode`).
    That is a tractable surface for a third-party security review, and a much smaller one than a
    full networking + crypto + consensus stack.
 
