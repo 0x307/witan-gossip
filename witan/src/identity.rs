@@ -1,15 +1,15 @@
-//! Pure Post-Quantum node identity management (`ML-KEM-768` + `ML-DSA-65`).
+//! Node identity management using `pqc-kem` (`MlKem768Keypair`) and `pqc-sig` (`MlDsa65Keypair`).
 //!
 //! `NodeIdentity` holds the live keypairs in memory. It is never serialized.
 //! Use `NodeIdentityPublic` for wire/API representation.
 
+use pqc_kem::fips203::MlKem768Keypair;
 use pqc_sig::fips204::MlDsa65Keypair;
 use pqc_sig::types::SigPublicKey;
 use rand::rngs::OsRng;
 use sha2::{Digest, Sha256};
 
 use crate::error::GossipError;
-use crate::kem::MlKem768Keypair;
 use crate::types::{NodeIdentityPublic, SIG_CTX_HANDSHAKE, SIG_CTX_MESSAGE, SIG_CTX_NODE_ID};
 
 /// Context constants for ML-DSA-65 domain separation.
@@ -18,16 +18,14 @@ pub const CTX_MESSAGE: &[u8] = SIG_CTX_MESSAGE;
 pub const CTX_NODE_ID: &[u8] = SIG_CTX_NODE_ID;
 
 /// Node identity: holds live pure-PQC keypairs in memory (`ML-KEM-768` + `ML-DSA-65`).
-///
-/// Never serialized. Use `public_view()` to get the serializable public parts.
 pub struct NodeIdentity {
     /// Deterministic node identifier: `hex(SHA-256(mlkem768_pk_bytes || mldsa65_pk_bytes))`.
     pub node_id: String,
 
-    /// Pure FIPS 203 `ML-KEM-768` keypair (`1184`-byte public key).
+    /// FIPS 203 `ML-KEM-768` keypair from `pqc-kem` (`1184`-byte public key).
     pub kem_keypair: MlKem768Keypair,
 
-    /// Pure FIPS 204 `ML-DSA-65` signing keypair (`1952`-byte public key).
+    /// FIPS 204 `ML-DSA-65` signing keypair from `pqc-sig` (`1952`-byte public key).
     pub sig_keypair: MlDsa65Keypair,
 
     /// Key epoch label. Default: `"ephemeral-runtime"`.
@@ -47,13 +45,14 @@ impl NodeIdentity {
     /// Generate a new random pure-PQC identity using `OsRng`.
     pub fn generate(key_epoch: &str) -> Result<Self, GossipError> {
         let mut rng = OsRng;
-        let kem_keypair = MlKem768Keypair::generate(&mut rng)?;
+        let kem_keypair = MlKem768Keypair::generate(&mut rng)
+            .map_err(|e| GossipError::IdentityError(format!("KEM keygen failed: {e}")))?;
         let sig_keypair = MlDsa65Keypair::generate(&mut rng)
             .map_err(|e| GossipError::IdentityError(format!("SIG keygen failed: {e}")))?;
 
-        let kem_pk_bytes = kem_keypair.public_key_bytes();
+        let kem_pk_bytes = kem_keypair.public_key().bytes;
         let sig_pk_bytes = sig_keypair.public_key().bytes;
-        let node_id = Self::derive_node_id(kem_pk_bytes, &sig_pk_bytes);
+        let node_id = Self::derive_node_id(&kem_pk_bytes, &sig_pk_bytes);
 
         Ok(Self {
             node_id,
@@ -71,13 +70,14 @@ impl NodeIdentity {
         sig_seed: &[u8],
         key_epoch: &str,
     ) -> Result<Self, GossipError> {
-        let kem_keypair = MlKem768Keypair::from_seed_bytes(mlkem_seed)?;
+        let kem_keypair = MlKem768Keypair::from_secret_key_bytes(mlkem_seed)
+            .map_err(|e| GossipError::IdentityError(format!("KEM restore failed: {e}")))?;
         let sig_keypair = MlDsa65Keypair::from_secret_key_bytes(sig_seed)
             .map_err(|e| GossipError::IdentityError(format!("SIG restore failed: {e}")))?;
 
-        let kem_pk_bytes = kem_keypair.public_key_bytes();
+        let kem_pk_bytes = kem_keypair.public_key().bytes;
         let sig_pk_bytes = sig_keypair.public_key().bytes;
-        let node_id = Self::derive_node_id(kem_pk_bytes, &sig_pk_bytes);
+        let node_id = Self::derive_node_id(&kem_pk_bytes, &sig_pk_bytes);
 
         Ok(Self {
             node_id,
@@ -97,7 +97,7 @@ impl NodeIdentity {
 
     /// Get the public identity (safe to share).
     pub fn public_view(&self) -> Result<NodeIdentityPublic, GossipError> {
-        let kem_public_key_json = self.kem_keypair.public_key().to_json()?;
+        let kem_public_key_json = self.kem_public_key_json()?;
         let sig_public_key_hex = self.sig_public_key_hex();
 
         Ok(NodeIdentityPublic {
@@ -171,9 +171,10 @@ impl NodeIdentity {
         }
     }
 
-    /// Get `ML-KEM-768` public key as JSON string.
+    /// Get `pqc_kem::types::KemPublicKey` (`ML-KEM-768`) serialized as JSON string.
     pub fn kem_public_key_json(&self) -> Result<String, GossipError> {
-        self.kem_keypair.public_key().to_json()
+        serde_json::to_string(&self.kem_keypair.public_key())
+            .map_err(|e| GossipError::SerializationError(format!("KEM pk to_json: {e}")))
     }
 
     /// Get `ML-DSA-65` public key as hex string.
@@ -188,6 +189,6 @@ impl NodeIdentity {
 
     /// Get `ML-KEM-768` public key as canonical `1184` bytes.
     pub fn kem_public_key_canonical_bytes(&self) -> Result<Vec<u8>, GossipError> {
-        Ok(self.kem_keypair.public_key_bytes().to_vec())
+        Ok(self.kem_keypair.public_key().bytes)
     }
 }

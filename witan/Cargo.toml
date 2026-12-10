@@ -21,8 +21,8 @@ name = "witan"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-# Pure FIPS 203 ML-KEM-768 (zero classical X25519 / hybrid KEM anywhere)
-ml-kem = { version = "0.3", default-features = false, features = ["alloc", "zeroize"] }
+# Post-Quantum KEM: pure FIPS 203 ML-KEM-768 via 0x307 pqc-kem
+pqc-kem = { version = "0.3.3" }
 
 # Pure FIPS 204 ML-DSA-65
 pqc-sig = { version = "0.5.3" }

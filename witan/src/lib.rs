@@ -65,7 +65,6 @@ pub mod error;
 pub mod gossip;
 pub mod handshake;
 pub mod identity;
-pub mod kem;
 pub mod quorum;
 pub mod rotation;
 pub mod secure;

@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 
-use crate::kem::{MlKem768Ciphertext, MlKem768Keypair, MlKem768PublicKey};
+use pqc_kem::fips203::MlKem768Keypair;
+use pqc_kem::types::{KemAlgorithm, KemCiphertext, KemPublicKey};
 use rand::rngs::OsRng;
 
 use crate::error::GossipError;
@@ -234,7 +235,7 @@ impl HandshakeManager {
             .map_err(|e| GossipError::CryptoError(format!("getrandom failed: {e}")))?;
 
         // Get KEM public key as JSON
-        let kem_pk_json = identity.kem_keypair.public_key().to_json()?;
+        let kem_pk_json = identity.kem_public_key_json()?;
 
         // Get SIG public key bytes
         let sig_pk_bytes = identity.sig_public_key_bytes();
@@ -329,16 +330,27 @@ impl HandshakeManager {
             return Err(GossipError::HandshakeError("nonce mismatch".to_string()));
         }
 
-        // Parse server's pure ML-KEM-768 public key
-        let server_kem_pk = MlKem768PublicKey::from_json(&ack.kem_public_key_json)?;
+        // Parse server's pure ML-KEM-768 public key via pqc-kem
+        let server_kem_pk: KemPublicKey = serde_json::from_str(&ack.kem_public_key_json)
+            .map_err(|e| GossipError::CryptoError(format!("KEM pk from_json: {e}")))?;
+        if server_kem_pk.algorithm != KemAlgorithm::MlKem768 {
+            return Err(GossipError::CryptoError(format!(
+                "expected ML-KEM-768 public key, got {:?}",
+                server_kem_pk.algorithm
+            )));
+        }
 
         // Encapsulate: generates (ciphertext, shared_secret)
         let mut rng = OsRng;
-        let (ciphertext, shared_secret) = MlKem768Keypair::encapsulate_to(&mut rng, &server_kem_pk)?;
-        let shared_secret_32b = *shared_secret;
+        let (ciphertext, shared_secret) = MlKem768Keypair::encapsulate(&mut rng, &server_kem_pk)
+            .map_err(|e| GossipError::CryptoError(format!("KEM encapsulate failed: {e}")))?;
+        let shared_secret_32b = shared_secret
+            .as_32_bytes()
+            .map_err(|e| GossipError::CryptoError(format!("shared secret not 32 bytes: {e}")))?;
 
         // Serialize ciphertext to JSON (for wire)
-        let ciphertext_json = ciphertext.to_json()?;
+        let ciphertext_json = serde_json::to_string(&ciphertext)
+            .map_err(|e| GossipError::SerializationError(format!("ciphertext to_json: {e}")))?;
 
         // Serialize ciphertext to bytes (for session ID derivation)
         let kem_ciphertext_bytes = bincode::serialize(&ciphertext)
@@ -440,12 +452,24 @@ impl HandshakeManager {
                 }
             };
 
-        // Parse pure ML-KEM-768 ciphertext from JSON
-        let ciphertext = MlKem768Ciphertext::from_json(&finish.kem_ciphertext_json)?;
+        // Parse pure ML-KEM-768 ciphertext from JSON via pqc-kem
+        let ciphertext: KemCiphertext = serde_json::from_str(&finish.kem_ciphertext_json)
+            .map_err(|e| GossipError::CryptoError(format!("ciphertext from_json: {e}")))?;
+        if ciphertext.algorithm != KemAlgorithm::MlKem768 {
+            return Err(GossipError::CryptoError(format!(
+                "expected ML-KEM-768 ciphertext, got {:?}",
+                ciphertext.algorithm
+            )));
+        }
 
         // Decapsulate: recover shared secret
-        let shared_secret = identity.kem_keypair.decapsulate(&ciphertext)?;
-        let shared_secret_32b = *shared_secret;
+        let shared_secret = identity
+            .kem_keypair
+            .decapsulate(&ciphertext)
+            .map_err(|e| GossipError::CryptoError(format!("KEM decapsulate failed: {e}")))?;
+        let shared_secret_32b = shared_secret
+            .as_32_bytes()
+            .map_err(|e| GossipError::CryptoError(format!("shared secret not 32 bytes: {e}")))?;
 
         // Serialize ciphertext to bytes for session ID derivation
         let kem_ciphertext_bytes = bincode::serialize(&ciphertext)
