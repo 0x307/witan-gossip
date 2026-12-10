@@ -1,36 +1,14 @@
 //! **Historical / catch-up verification** (WP6, spec §18): a mode that is *separate from and
-//! never usable for* the live path.
-//!
-//! Frames replayed from JetStream are old by construction. The live pipeline
-//! ([`crate::secure::node::SecureNode::receive`]) rejects them twice: witan's own outer 30 s age check
-//! (unsigned timestamp, cannot be disabled inside the component) and the signed
-//! `created_at`/`not_after` window. Catch-up therefore needs its own verifier:
-//!
-//! | Live (`SecureNode::receive`)                      | Historical ([`HistoricalVerifier::verify`]) |
-//! |---------------------------------------------------|---------------------------------------------|
-//! | outer verify through witan (age-checked, 30 s)    | **native** outer verify: signature + id + version + size, **no age** ([`OuterSignatureVerifier`]) |
-//! | `now ≤ not_after`, `now − created ≤ 30 s`         | bounded historical window `now − created ≤ max_age_ms`, `created ≤ now + skew`, sane lifetime |
-//! | admission at `now`                                | admission **as of the frame's time** ([`HistoricalAdmission`]) |
-//! | per-`(sender, boot)` replay window + seen-cache   | same replay window + a long-lived seen-cache + **stream-sequence cursor per stream** |
-//! | result: `Delivered` → `VerifiedFrame`             | result: [`HistoricalFrame`] (a different, sealed type) |
-//!
-//! Additional checks that only exist here: the JetStream *storage time* of the message must not
-//! precede the frame's `created_at` (+skew) and must not trail it by more than
-//! `max_store_delay_ms` — so an operator/broker cannot re-inject a captured old frame into the
-//! stream and have it accepted as fresh history.
+//! never usable for* the live path (`PurePqc` v2 `SHA3-512` default & `Hybrid` v1 `SHA-256` bridge).
 //!
 //! # Structural separation (like `VerifiedFrame`)
-//!
-//! `HistoricalFrame` has private fields, is `#[non_exhaustive]`, carries a seal from a private
-//! module, and is only produced by [`HistoricalVerifier::verify`]. It does not convert into a
-//! `Delivered`/`VerifiedFrame`, and the verifier's crypto type does not implement
-//! [`crate::secure::crypto::EnvelopeVerifier`], so it cannot be plugged into `SecureNode` either.
 //!
 //! ```compile_fail
 //! // fields are private: no struct expression outside this crate
 //! use witan::secure::historical::{HistoricalFrame, StreamPosition};
 //! fn forge(f: witan::secure::SecureFrame) -> HistoricalFrame {
-//!     HistoricalFrame { frame: f, message_id: [0; 32], wire_message_id: [0; 32],
+//!     HistoricalFrame { frame: f, message_id: witan::CryptoDigest::zero_pqc(),
+//!         wire_message_id: witan::CryptoDigest::zero_pqc(),
 //!         position: StreamPosition { stream: String::new(), seq: 1, stored_at_ms: None } }
 //! }
 //! ```
@@ -44,7 +22,7 @@
 //! // the constructor is private
 //! use witan::secure::historical::{HistoricalFrame, StreamPosition};
 //! fn forge(f: witan::secure::SecureFrame) -> HistoricalFrame {
-//!     HistoricalFrame::new(f, [0; 32], [0; 32],
+//!     HistoricalFrame::new(f, witan::CryptoDigest::zero_pqc(), witan::CryptoDigest::zero_pqc(),
 //!         StreamPosition { stream: String::new(), seq: 1, stored_at_ms: None })
 //! }
 //! ```
@@ -65,11 +43,12 @@
 
 use std::collections::HashMap;
 
-use sha2::{Digest, Sha256};
-
+use crate::profile::{CryptoDigest, CryptoProfile};
 use crate::secure::crypto::OuterSignatureVerifier;
 use crate::secure::error::{AdmissionError, CryptoError, DecodeError, Error};
-use crate::secure::frame::{SecureFrame, MAX_BODY_BYTES, MAX_FRAME_BYTES};
+use crate::secure::frame::{
+    sig_pk_fingerprint_for, SecureFrame, MAX_BODY_BYTES, MAX_FRAME_BYTES,
+};
 use crate::secure::outer::{OuterEnvelope, MAX_OUTER_BYTES};
 use crate::secure::replay::ReplayTracker;
 use crate::secure::seen::SeenCache;
@@ -102,9 +81,9 @@ pub struct StreamPosition {
 #[derive(Debug, Clone)]
 pub struct AsOfQuery<'a> {
     pub sender_node_id: &'a str,
-    pub sig_pk_sha256: &'a [u8; 32],
+    pub sig_pk_digest: &'a CryptoDigest,
     pub key_epoch: &'a str,
-    pub credential_digest: &'a [u8; 32],
+    pub credential_digest: &'a CryptoDigest,
     /// The frame's signed `created_at_ms`: the credential must have been valid then.
     pub created_at_ms: u64,
     /// `max(created_at, stored_at)`: the signer must not have been revoked at or before this.
@@ -126,7 +105,11 @@ pub struct HistoricalConfig {
     pub network: String,
     /// Epochs whose frames are accepted (must not be empty: nothing is accepted otherwise).
     pub allowed_epochs: Vec<String>,
-    /// Bounded historical window: `now − created_at ≤ max_age_ms` (default 24 h = stream `max_age`).
+    /// Cryptographic profile policy (`PurePqc` by default).
+    pub crypto_profile: CryptoProfile,
+    /// Whether to accept historical v1 `Hybrid` frames when `crypto_profile == PurePqc`.
+    pub accept_hybrid_bridge: bool,
+    /// Bounded historical window: `now − created_at ≤ max_age_ms` (default 24 h).
     pub max_age_ms: u64,
     /// Future side: `created_at − now ≤ clock_skew_ms` (default 30 s).
     pub clock_skew_ms: u64,
@@ -149,6 +132,8 @@ impl HistoricalConfig {
         Self {
             network: network.into(),
             allowed_epochs,
+            crypto_profile: CryptoProfile::PurePqc,
+            accept_hybrid_bridge: false,
             max_age_ms: 24 * 60 * 60 * 1000,
             clock_skew_ms: 30_000,
             max_lifetime_ms: 120_000,
@@ -164,13 +149,13 @@ impl HistoricalConfig {
     }
 }
 
-/// A frame that passed the **historical** pipeline. Not a `Delivered`, not a `VerifiedFrame`.
+/// A frame that passed the **historical** pipeline. Not a `Delivered`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HistoricalFrame {
     frame: SecureFrame,
-    message_id: [u8; 32],
-    wire_message_id: [u8; 32],
+    message_id: CryptoDigest,
+    wire_message_id: CryptoDigest,
     position: StreamPosition,
     _seal: seal::Seal,
 }
@@ -178,8 +163,8 @@ pub struct HistoricalFrame {
 impl HistoricalFrame {
     fn new(
         frame: SecureFrame,
-        message_id: [u8; 32],
-        wire_message_id: [u8; 32],
+        message_id: CryptoDigest,
+        wire_message_id: CryptoDigest,
         position: StreamPosition,
     ) -> Self {
         Self {
@@ -201,10 +186,10 @@ impl HistoricalFrame {
         &self.frame.subject
     }
     /// Frame-level id (`Nats-Msg-Id`).
-    pub fn message_id(&self) -> [u8; 32] {
+    pub fn message_id(&self) -> CryptoDigest {
         self.message_id
     }
-    pub fn wire_message_id(&self) -> [u8; 32] {
+    pub fn wire_message_id(&self) -> CryptoDigest {
         self.wire_message_id
     }
     pub fn position(&self) -> &StreamPosition {
@@ -235,18 +220,12 @@ pub enum HistoricalError {
     EpochNotAllowed(String),
     LifetimeInvalid,
     FutureDated,
-    /// Older than the bounded historical window.
     OutsideHistoricalWindow,
-    /// The stream stored the message *before* the frame claims to have been created.
     StoredBeforeCreated,
-    /// The stream stored the message long after the frame's creation (re-injection).
     StoredTooLate,
-    /// Subject binding / replay-window violation (the live pipeline's typed error).
     Pipeline(Error),
-    /// Admission as of the frame's time failed.
     Unadmitted(AdmissionError),
     HopLimitExceeded,
-    /// Stream sequence did not increase over the last accepted one of that stream.
     StreamSeqNotIncreasing {
         last: u64,
         got: u64,
@@ -304,9 +283,7 @@ impl HistoricalStats {
     }
 }
 
-/// The historical verifier. Owns its replay / dedup / stream-cursor state, **independent** of any
-/// live `SecureNode` (use [`HistoricalVerifier::note_live`] to tell it what the live path already
-/// delivered).
+/// The historical verifier.
 pub struct HistoricalVerifier<O, A> {
     cfg: HistoricalConfig,
     outer: O,
@@ -321,6 +298,7 @@ impl<O, A> core::fmt::Debug for HistoricalVerifier<O, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HistoricalVerifier")
             .field("network", &self.cfg.network)
+            .field("crypto_profile", &self.cfg.crypto_profile)
             .field("cursors", &self.cursors)
             .finish_non_exhaustive()
     }
@@ -329,7 +307,6 @@ impl<O, A> core::fmt::Debug for HistoricalVerifier<O, A> {
 impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A> {
     pub fn new(cfg: HistoricalConfig, outer: O, admission: A) -> Self {
         let replay = ReplayTracker::new(cfg.seq_window, cfg.max_seq_gap, cfg.max_tracked_senders);
-        // dedup entries live as long as the historical window
         let seen = SeenCache::new(
             cfg.seen_capacity,
             cfg.max_age_ms.saturating_add(cfg.max_lifetime_ms),
@@ -362,14 +339,13 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
         self.cursors.get(stream).copied().unwrap_or(0)
     }
 
-    /// Record a message id the **live** path already delivered, so catch-up does not deliver it
-    /// again (duplicate suppression at the live/historical boundary).
-    pub fn note_live(&mut self, message_id: [u8; 32], now_ms: u64) {
+    /// Record a message id the **live** path already delivered.
+    pub fn note_live(&mut self, message_id: impl Into<CryptoDigest>, now_ms: u64) {
         self.seen.insert(message_id, now_ms);
     }
 
     /// `true` if `message_id` was already delivered (live or historical).
-    pub fn already_delivered(&mut self, message_id: &[u8; 32], now_ms: u64) -> bool {
+    pub fn already_delivered(&mut self, message_id: impl Into<CryptoDigest>, now_ms: u64) -> bool {
         self.seen.contains(message_id, now_ms)
     }
 
@@ -401,14 +377,12 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
         now_ms: u64,
     ) -> Result<HistoricalFrame, HistoricalError> {
         use HistoricalError as E;
-        // 0. size gate
         if envelope.len() > self.cfg.max_envelope_bytes {
             return Err(E::EnvelopeTooLarge {
                 len: envelope.len(),
                 max: self.cfg.max_envelope_bytes,
             });
         }
-        // 1. outer: strict decode + NATIVE signature/id verification (no age check)
         let outer = OuterEnvelope::decode(envelope).map_err(E::OuterMalformed)?;
         self.outer
             .verify_outer(&outer)
@@ -416,7 +390,6 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
         if outer.ttl == 0 {
             return Err(E::HopLimitExceeded);
         }
-        // 2. frame
         if outer.payload.len() > self.cfg.max_frame_bytes {
             return Err(E::FrameTooLarge {
                 len: outer.payload.len(),
@@ -428,9 +401,20 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
                 DecodeError::UnsupportedVersion(v) => E::UnsupportedFrameVersion(v),
                 other => E::FrameDecode(other),
             })?;
-        // 3. signer ⇄ sender binding
-        let fingerprint: [u8; 32] = Sha256::digest(&outer.sender_public_key).into();
-        if fingerprint != frame.sender_sig_pk_sha256 {
+        let Some(frame_profile) = frame.profile() else {
+            return Err(E::UnsupportedFrameVersion(frame.frame_version));
+        };
+        if outer.profile() != Some(frame_profile)
+            || !self
+                .cfg
+                .crypto_profile
+                .accepts(frame_profile, self.cfg.accept_hybrid_bridge)
+        {
+            return Err(E::UnsupportedFrameVersion(frame.frame_version));
+        }
+
+        let fingerprint = sig_pk_fingerprint_for(frame_profile, &outer.sender_public_key);
+        if fingerprint != frame.sender_sig_pk_digest {
             return Err(E::SignerKeyMismatch);
         }
         if outer.sender_node_id != frame.sender_node_id {
@@ -439,14 +423,12 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
         if outer.payload_type != frame.payload_type {
             return Err(E::OuterPayloadTypeMismatch);
         }
-        // 4. network / epoch
         if frame.network != self.cfg.network {
             return Err(E::NetworkMismatch);
         }
         if !self.cfg.allowed_epochs.contains(&frame.epoch) {
             return Err(E::EpochNotAllowed(frame.epoch.clone()));
         }
-        // 5. bounded historical time window (signed timestamps)
         match frame.not_after_ms.checked_sub(frame.created_at_ms) {
             Some(l) if l <= self.cfg.max_lifetime_ms => {}
             _ => return Err(E::LifetimeInvalid),
@@ -457,7 +439,6 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
         if now_ms.saturating_sub(frame.created_at_ms) > self.cfg.max_age_ms {
             return Err(E::OutsideHistoricalWindow);
         }
-        // 5b. storage-time cross-check (a broker cannot re-inject old frames as fresh history)
         let mut observed = frame.created_at_ms;
         if let Some(stored) = position.stored_at_ms {
             if stored.saturating_add(self.cfg.clock_skew_ms) < frame.created_at_ms {
@@ -468,13 +449,11 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
             }
             observed = observed.max(stored);
         }
-        // 6. subject binding against the subject the stream stored it under
         subject_bind::check_binding(&frame, delivered_subject).map_err(E::Pipeline)?;
-        // 7. admission AS OF the frame's time
         self.admission
             .admit_as_of(&AsOfQuery {
                 sender_node_id: &frame.sender_node_id,
-                sig_pk_sha256: &fingerprint,
+                sig_pk_digest: &fingerprint,
                 key_epoch: &frame.key_epoch,
                 credential_digest: &frame.credential_digest,
                 created_at_ms: frame.created_at_ms,
@@ -482,11 +461,9 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
                 now_ms,
             })
             .map_err(E::Unadmitted)?;
-        // 8. hop limit
         if outer.ttl > frame.hop_limit {
             return Err(E::HopLimitExceeded);
         }
-        // 9. stream-sequence order
         let last = self.cursors.get(&position.stream).copied().unwrap_or(0);
         if position.seq <= last {
             return Err(E::StreamSeqNotIncreasing {
@@ -494,7 +471,6 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
                 got: position.seq,
             });
         }
-        // 10. per-(sender, boot) replay window, then duplicate cache
         let decision = self
             .replay
             .check(
@@ -505,10 +481,9 @@ impl<O: OuterSignatureVerifier, A: HistoricalAdmission> HistoricalVerifier<O, A>
             )
             .map_err(E::Pipeline)?;
         let message_id = frame.message_id();
-        if self.seen.contains(&message_id, now_ms) {
+        if self.seen.contains(message_id, now_ms) {
             return Err(E::DuplicateMessage);
         }
-        // 11. commit
         self.replay.commit(
             &frame.sender_node_id,
             &frame.boot_id,

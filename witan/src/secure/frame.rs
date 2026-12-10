@@ -1,43 +1,26 @@
 //! `SecureFrame` – the application-security layer carried **inside** witan's signed payload.
 //!
-//! # Wire format (version 1)
-//!
-//! `bincode 1.x` fixint / little-endian layout, field order fixed (spec §8.2), with
-//! the strict decoder from [`crate::secure::codec`] (bounded lengths, no trailing bytes):
-//!
-//! | # | Field                  | Encoding                  | Rule |
-//! |---|------------------------|---------------------------|------|
-//! | 1 | `frame_version`        | `u8`                      | must be `1` |
-//! | 2 | `network`              | `u64` len + UTF-8         | ≤ 128 B |
-//! | 3 | `epoch`                | `u64` len + UTF-8         | ≤ 128 B |
-//! | 4 | `subject`              | `u64` len + UTF-8         | ≤ 128 B; exact NATS subject it was published on |
-//! | 5 | `payload_type`         | `u8`                      | witan payload type `0..=4` |
-//! | 6 | `sender_node_id`       | `u64` len + UTF-8         | ≤ 128 B |
-//! | 7 | `sender_sig_pk_sha256` | 32 raw bytes              | SHA-256 of the witan ML-DSA-65 public key |
-//! | 8 | `key_epoch`            | `u64` len + UTF-8         | ≤ 128 B |
-//! | 9 | `credential_digest`    | 32 raw bytes              | SHA-256 of the erand-nats credential |
-//! | 10| `boot_id`              | 16 raw bytes              | random per process start |
-//! | 11| `seq`                  | `u64` LE                  | ≥ 1, strictly increasing per `(sender, boot_id)` |
-//! | 12| `created_at_ms`        | `u64` LE                  | signed issue time |
-//! | 13| `not_after_ms`         | `u64` LE                  | signed expiry |
-//! | 14| `hop_limit`            | `u8`                      | signed maximum hop count `1..=16` |
-//! | 15| `enc`                  | `u8`                      | `0` plaintext, `1` sealed box (reserved) |
-//! | 16| `body`                 | `u64` len + bytes         | ≤ [`MAX_BODY_BYTES`] |
-//!
-//! Because every variable-length field is length-prefixed and every fixed-width field has
-//! a fixed size, the encoding is injective: two different frames can never encode to the
-//! same bytes (`tests/properties.rs` checks `decode∘encode = id` and
-//! `encode∘decode = id` for every accepted input).
+//! # Wire Formats
+//! - **Version 2 ([`FRAME_VERSION_PQC`], default `PurePqc`)**: `sender_sig_pk_digest` and
+//!   `credential_digest` are `64` raw bytes (`SHA3-512`), and [`SecureFrame::message_id`] is
+//!   `64`-byte `SHA3-512`.
+//! - **Version 1 ([`FRAME_VERSION_HYBRID`], opt-in `Hybrid` bridge)**: `sender_sig_pk_digest` and
+//!   `credential_digest` are `32` raw bytes (`SHA-256`), and [`SecureFrame::message_id`] is
+//!   `32`-byte `SHA-256`.
 
-use sha2::{Digest, Sha256};
-
+use crate::profile::{sha3_512_concat, CryptoDigest, CryptoProfile};
 use crate::secure::codec::{put_bytes, Reader};
 use crate::secure::error::DecodeError;
 
-/// `frame_version` implemented by this crate.
-pub const FRAME_VERSION: u8 = 1;
-/// Maximum byte length of every string field.
-pub const MAX_STR_BYTES: usize = 256;
+/// Default pure-PQC `frame_version` (`SHA3-512` `64`-byte digests).
+pub const FRAME_VERSION_PQC: u8 = 2;
+/// Transitional hybrid `frame_version` (`SHA-256` `32`-byte digests).
+pub const FRAME_VERSION_HYBRID: u8 = 1;
+/// Default `frame_version` emitted by this crate (`PurePqc` v2).
+pub const FRAME_VERSION: u8 = FRAME_VERSION_PQC;
+
+/// Maximum byte length of every string field (accommodates `128`-char `SHA3-512` hex tokens in quorum reply subjects).
+pub const MAX_STR_BYTES: usize = 512;
 /// Maximum signed hop limit.
 pub const MAX_HOP_LIMIT: u8 = 16;
 /// witan's default `max_message_bytes`; the whole encoded frame must fit.
@@ -51,10 +34,12 @@ pub const ENC_PLAINTEXT: u8 = 0;
 /// `enc` value: `pqc_kem::aead_wrap::SealedBox` body (reserved; not interpreted here).
 pub const ENC_SEALED_BOX: u8 = 1;
 
-/// Domain-separation label for [`SecureFrame::message_id`] (WITAN_* naming decision).
+/// Domain-separation label for v2 pure-PQC [`SecureFrame::message_id`].
+pub const MESSAGE_ID_LABEL_PQC: &[u8] = b"WITAN_SECURE_FRAME_ID_PQC_V2";
+/// Domain-separation label for v1 hybrid [`SecureFrame::message_id`].
 pub const MESSAGE_ID_LABEL: &[u8] = b"WITAN_SECURE_FRAME_ID_V1";
 
-/// The signed application frame (see module docs for the byte layout).
+/// The signed application frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecureFrame {
     pub frame_version: u8,
@@ -64,9 +49,11 @@ pub struct SecureFrame {
     pub subject: String,
     pub payload_type: u8,
     pub sender_node_id: String,
-    pub sender_sig_pk_sha256: [u8; 32],
+    /// `SHA3-512` (`64`B in v2 `PurePqc`) or `SHA-256` (`32`B in v1 `Hybrid`) of the witan `ML-DSA-65` public key.
+    pub sender_sig_pk_digest: CryptoDigest,
     pub key_epoch: String,
-    pub credential_digest: [u8; 32],
+    /// `SHA3-512` (`64`B in v2 `PurePqc`) or `SHA-256` (`32`B in v1 `Hybrid`) of the `erand-nats` credential.
+    pub credential_digest: CryptoDigest,
     pub boot_id: [u8; 16],
     pub seq: u64,
     /// Signed `issued_at`.
@@ -79,9 +66,31 @@ pub struct SecureFrame {
     pub body: Vec<u8>,
 }
 
-/// `SHA-256` fingerprint of a witan signing public key.
-pub fn sig_pk_fingerprint(pk: &[u8]) -> [u8; 32] {
-    Sha256::digest(pk).into()
+/// Pure-PQC `SHA3-512` (`64`-byte) fingerprint of a witan signing public key.
+pub fn sig_pk_fingerprint_pqc(pk: &[u8]) -> [u8; 64] {
+    sha3_512_concat(&[pk])
+}
+
+/// Transitional hybrid `SHA-256` (`32`-byte) fingerprint of a witan signing public key.
+#[cfg(feature = "hybrid")]
+pub fn sig_pk_fingerprint_hybrid(pk: &[u8]) -> [u8; 32] {
+    crate::profile::sha256_concat(&[pk])
+}
+
+/// Profile-dispatched fingerprint of a witan signing public key.
+pub fn sig_pk_fingerprint_for(profile: CryptoProfile, pk: &[u8]) -> CryptoDigest {
+    match profile {
+        CryptoProfile::PurePqc => CryptoDigest::Sha3_512(sig_pk_fingerprint_pqc(pk)),
+        #[cfg(feature = "hybrid")]
+        CryptoProfile::Hybrid => CryptoDigest::Sha256(sig_pk_fingerprint_hybrid(pk)),
+        #[cfg(not(feature = "hybrid"))]
+        CryptoProfile::Hybrid => CryptoDigest::Sha3_512(sig_pk_fingerprint_pqc(pk)),
+    }
+}
+
+/// Default (`PurePqc` `SHA3-512`) fingerprint of a witan signing public key.
+pub fn sig_pk_fingerprint(pk: &[u8]) -> CryptoDigest {
+    CryptoDigest::Sha3_512(sig_pk_fingerprint_pqc(pk))
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), DecodeError> {
@@ -93,21 +102,47 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Result<(), DecodeError> {
 }
 
 impl SecureFrame {
-    /// Canonical encoding. Fails (instead of truncating) if a field exceeds its limit.
+    /// Returns the [`CryptoProfile`] implied by `self.frame_version`.
+    pub const fn profile(&self) -> Option<CryptoProfile> {
+        match self.frame_version {
+            FRAME_VERSION_PQC => Some(CryptoProfile::PurePqc),
+            FRAME_VERSION_HYBRID => Some(CryptoProfile::Hybrid),
+            _ => None,
+        }
+    }
+
+    /// Canonical encoding. Fails if a field exceeds its limit or if digest widths don't match `frame_version`.
     pub fn encode(&self) -> Result<Vec<u8>, DecodeError> {
+        let expected_profile = self
+            .profile()
+            .ok_or(DecodeError::UnsupportedVersion(self.frame_version))?;
+        if self.sender_sig_pk_digest.profile() != expected_profile
+            || self.credential_digest.profile() != expected_profile
+        {
+            return Err(DecodeError::InvalidValue("digest_profile"));
+        }
+        if self.payload_type > MAX_PAYLOAD_TYPE {
+            return Err(DecodeError::InvalidValue("payload_type"));
+        }
+        if self.hop_limit == 0 || self.hop_limit > MAX_HOP_LIMIT {
+            return Err(DecodeError::InvalidValue("hop_limit"));
+        }
+        if self.enc > ENC_SEALED_BOX {
+            return Err(DecodeError::InvalidValue("enc"));
+        }
         if self.body.len() > MAX_BODY_BYTES {
             return Err(DecodeError::LengthOutOfRange);
         }
-        let mut out = Vec::with_capacity(256 + self.body.len());
+        let mut out = Vec::with_capacity(384 + self.body.len());
         out.push(self.frame_version);
         put_str(&mut out, &self.network)?;
         put_str(&mut out, &self.epoch)?;
         put_str(&mut out, &self.subject)?;
         out.push(self.payload_type);
         put_str(&mut out, &self.sender_node_id)?;
-        out.extend_from_slice(&self.sender_sig_pk_sha256);
+        out.extend_from_slice(self.sender_sig_pk_digest.as_bytes());
         put_str(&mut out, &self.key_epoch)?;
-        out.extend_from_slice(&self.credential_digest);
+        out.extend_from_slice(self.credential_digest.as_bytes());
         out.extend_from_slice(&self.boot_id);
         out.extend_from_slice(&self.seq.to_le_bytes());
         out.extend_from_slice(&self.created_at_ms.to_le_bytes());
@@ -130,9 +165,12 @@ impl SecureFrame {
         }
         let mut r = Reader::new(bytes);
         let frame_version = r.u8()?;
-        if frame_version != FRAME_VERSION {
-            return Err(DecodeError::UnsupportedVersion(frame_version));
-        }
+        let is_pqc = match frame_version {
+            FRAME_VERSION_PQC => true,
+            #[cfg(feature = "hybrid")]
+            FRAME_VERSION_HYBRID => false,
+            _ => return Err(DecodeError::UnsupportedVersion(frame_version)),
+        };
         let network = r.string(MAX_STR_BYTES)?;
         let epoch = r.string(MAX_STR_BYTES)?;
         let subject = r.string(MAX_STR_BYTES)?;
@@ -141,9 +179,17 @@ impl SecureFrame {
             return Err(DecodeError::InvalidValue("payload_type"));
         }
         let sender_node_id = r.string(MAX_STR_BYTES)?;
-        let sender_sig_pk_sha256 = r.array::<32>()?;
+        let sender_sig_pk_digest = if is_pqc {
+            CryptoDigest::Sha3_512(r.array::<64>()?)
+        } else {
+            CryptoDigest::Sha256(r.array::<32>()?)
+        };
         let key_epoch = r.string(MAX_STR_BYTES)?;
-        let credential_digest = r.array::<32>()?;
+        let credential_digest = if is_pqc {
+            CryptoDigest::Sha3_512(r.array::<64>()?)
+        } else {
+            CryptoDigest::Sha256(r.array::<32>()?)
+        };
         let boot_id = r.array::<16>()?;
         let seq = r.u64()?;
         let created_at_ms = r.u64()?;
@@ -165,7 +211,7 @@ impl SecureFrame {
             subject,
             payload_type,
             sender_node_id,
-            sender_sig_pk_sha256,
+            sender_sig_pk_digest,
             key_epoch,
             credential_digest,
             boot_id,
@@ -178,35 +224,52 @@ impl SecureFrame {
         })
     }
 
-    /// SHA-256 of the body (the "payload digest" in the message id).
-    pub fn body_digest(&self) -> [u8; 32] {
-        Sha256::digest(&self.body).into()
+    /// Body digest (`SHA3-512` `64`B for v2 `PurePqc`, `SHA-256` `32`B for v1 `Hybrid`).
+    pub fn body_digest(&self) -> CryptoDigest {
+        match self.frame_version {
+            #[cfg(feature = "hybrid")]
+            FRAME_VERSION_HYBRID => {
+                CryptoDigest::Sha256(crate::profile::sha256_concat(&[&self.body]))
+            }
+            _ => CryptoDigest::Sha3_512(sha3_512_concat(&[&self.body])),
+        }
     }
 
-    /// Frame-level `message_id`:
-    ///
-    /// `SHA-256( "WITAN_SECURE_FRAME_ID_V1" ‖ len(sender)‖sender ‖ len(epoch)‖epoch ‖
-    ///           boot_id ‖ seq_le ‖ SHA-256(body) )`
-    ///
-    /// Unique per `(sender, epoch, boot_id, seq)`; identical payloads from two senders
-    /// (or two sequence numbers) give different ids (witan weakness W3). Used for the
-    /// seen-cache, quorum acks and `Nats-Msg-Id`.
-    pub fn message_id(&self) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(MESSAGE_ID_LABEL);
-        h.update((self.sender_node_id.len() as u64).to_le_bytes());
-        h.update(self.sender_node_id.as_bytes());
-        h.update((self.epoch.len() as u64).to_le_bytes());
-        h.update(self.epoch.as_bytes());
-        h.update(self.boot_id);
-        h.update(self.seq.to_le_bytes());
-        h.update(self.body_digest());
-        h.finalize().into()
+    /// Frame-level `message_id` (`SHA3-512` `64`B for v2 `PurePqc`, `SHA-256` `32`B for v1 `Hybrid`),
+    /// binding `(sender_node_id, epoch, boot_id, seq, body_digest)`.
+    pub fn message_id(&self) -> CryptoDigest {
+        let sender_len = (self.sender_node_id.len() as u64).to_le_bytes();
+        let epoch_len = (self.epoch.len() as u64).to_le_bytes();
+        let seq_le = self.seq.to_le_bytes();
+        let body_d = self.body_digest();
+        match self.frame_version {
+            #[cfg(feature = "hybrid")]
+            FRAME_VERSION_HYBRID => CryptoDigest::Sha256(crate::profile::sha256_concat(&[
+                MESSAGE_ID_LABEL,
+                &sender_len,
+                self.sender_node_id.as_bytes(),
+                &epoch_len,
+                self.epoch.as_bytes(),
+                &self.boot_id,
+                &seq_le,
+                body_d.as_bytes(),
+            ])),
+            _ => CryptoDigest::Sha3_512(sha3_512_concat(&[
+                MESSAGE_ID_LABEL_PQC,
+                &sender_len,
+                self.sender_node_id.as_bytes(),
+                &epoch_len,
+                self.epoch.as_bytes(),
+                &self.boot_id,
+                &seq_le,
+                body_d.as_bytes(),
+            ])),
+        }
     }
 
     /// Lowercase hex of [`Self::message_id`] (the `Nats-Msg-Id` header value).
     pub fn message_id_hex(&self) -> String {
-        hex::encode(self.message_id())
+        self.message_id().to_hex()
     }
 }
 
@@ -216,15 +279,15 @@ mod tests {
 
     pub(crate) fn sample() -> SecureFrame {
         SecureFrame {
-            frame_version: FRAME_VERSION,
+            frame_version: FRAME_VERSION_PQC,
             network: "testnet".into(),
             epoch: "7".into(),
             subject: "erend.testnet.7.gossip.tx".into(),
             payload_type: 0,
             sender_node_id: "node-a".into(),
-            sender_sig_pk_sha256: [1; 32],
+            sender_sig_pk_digest: CryptoDigest::Sha3_512([1; 64]),
             key_epoch: "ke1".into(),
-            credential_digest: [2; 32],
+            credential_digest: CryptoDigest::Sha3_512([2; 64]),
             boot_id: [3; 16],
             seq: 1,
             created_at_ms: 1_000,
@@ -244,11 +307,22 @@ mod tests {
 
     #[test]
     fn golden_prefix_is_bincode_fixint() {
-        // version, then u64-LE length 7 + "testnet"
         let b = sample().encode().unwrap();
-        assert_eq!(&b[..1], &[1]);
+        assert_eq!(&b[..1], &[FRAME_VERSION_PQC]);
         assert_eq!(&b[1..9], &7u64.to_le_bytes());
         assert_eq!(&b[9..16], b"testnet");
+    }
+
+    #[cfg(feature = "hybrid")]
+    #[test]
+    fn hybrid_v1_round_trip_and_golden_prefix() {
+        let mut f = sample();
+        f.frame_version = FRAME_VERSION_HYBRID;
+        f.sender_sig_pk_digest = CryptoDigest::Sha256([1; 32]);
+        f.credential_digest = CryptoDigest::Sha256([2; 32]);
+        let b = f.encode().unwrap();
+        assert_eq!(&b[..1], &[1]);
+        assert_eq!(SecureFrame::decode(&b).unwrap(), f);
     }
 
     #[test]
@@ -269,10 +343,10 @@ mod tests {
     #[test]
     fn unknown_version_rejected() {
         let mut b = sample().encode().unwrap();
-        b[0] = 2;
+        b[0] = 99;
         assert_eq!(
             SecureFrame::decode(&b),
-            Err(DecodeError::UnsupportedVersion(2))
+            Err(DecodeError::UnsupportedVersion(99))
         );
     }
 
@@ -287,6 +361,7 @@ mod tests {
     fn message_id_binds_sender_epoch_boot_seq_payload() {
         let base = sample();
         let id = base.message_id();
+        assert_eq!(id.len(), 64);
         let mut v = base.clone();
         v.sender_node_id = "node-b".into();
         assert_ne!(v.message_id(), id, "sender");
@@ -302,7 +377,6 @@ mod tests {
         let mut v = base.clone();
         v.body = b"hellp".to_vec();
         assert_ne!(v.message_id(), id, "payload");
-        // Fields that are *not* part of the id do not change it.
         let mut v = base;
         v.created_at_ms += 1;
         assert_eq!(v.message_id(), id);

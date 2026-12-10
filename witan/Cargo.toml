@@ -34,14 +34,13 @@ bincode = "1.3.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
-# SHA-256 for message IDs, node IDs, transcript hashes
-sha2 = { version = "0.10", default-features = false, features = ["oid"] }
+# FIPS 202 SHA3-512 & SHAKE-256 for pure-PQC digests, session KDF, and handshake MACs
+sha3 = { version = "0.10", default-features = false }
 
-# HKDF for session ID derivation
-hkdf = "0.12"
-
-# HMAC for server MAC in handshake finish ACK
-hmac = "0.12"
+# Transitional SHA-2 / HKDF / HMAC bridge primitives (compiled only with the `hybrid` feature)
+sha2 = { version = "0.10", default-features = false, features = ["oid"], optional = true }
+hkdf = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
 
 # Hex encoding for node IDs, session IDs, public keys in JSON
 hex = "0.4"
@@ -64,7 +63,9 @@ getrandom = { version = "0.2" }
 proptest = "1.4"
 
 [features]
-default = ["component", "native-crypto"]
+default = ["component", "native-crypto", "pure-pqc", "hybrid"]
+pure-pqc = []
+hybrid = ["dep:sha2", "dep:hkdf", "dep:hmac"]
 component = ["dep:wit-bindgen"]
 native-crypto = []
 wasi-abi = []

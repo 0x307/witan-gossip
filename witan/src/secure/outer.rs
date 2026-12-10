@@ -1,35 +1,14 @@
-//! witan `GossipEnvelope` v1 outer codec (bincode-1.x fixint layout) and signing framing.
-//!
-//! This is a *strict re-implementation of the wire format only*; the crate does not
-//! depend on `witan`. Interoperability with the real component is proven by
-//! `wasmtime-test` (native ⇄ component, both directions).
-//!
-//! Layout (witan 0.2.1 `types::GossipEnvelope`, field order fixed):
-//!
-//! | field                | bincode encoding |
-//! |----------------------|------------------|
-//! | `version`            | `u8` (= 1) |
-//! | `message_id`         | `[u8; 32]` raw |
-//! | `sender_node_id`     | `u64` len + UTF-8 |
-//! | `sender_public_key`  | `u64` len + bytes (1952) |
-//! | `payload_type`       | **`u32` LE** (serde enum discriminant, not `u8`) |
-//! | `payload`            | `u64` len + bytes |
-//! | `signature`          | `u64` len + bytes (3309) |
-//! | `timestamp_unix_ms`  | `u64` LE (**unsigned**) |
-//! | `ttl`                | `u8` (**unsigned**, last byte) |
-//!
-//! Signing framing (witan `NodeIdentity::sign`): the ML-DSA-65 message is
-//! `0x00 ‖ len(ctx) ‖ ctx ‖ signing_input` signed with the *empty* FIPS 204 context,
-//! where `signing_input = message_id ‖ payload_type_byte ‖ payload` and
-//! `ctx = WITAN_GOSSIP_MESSAGE_V1`.
+//! witan `GossipEnvelope` outer codec (bincode-1.x fixint layout) and signing framing
+//! for both v2 `PurePqc` (`64`-byte `SHA3-512`) and v1 `Hybrid` (`32`-byte `SHA-256`).
 
-use sha2::{Digest, Sha256};
-
+use crate::profile::{sha3_512_concat, CryptoDigest, CryptoProfile};
 use crate::secure::codec::{put_bytes, put_u64, Reader};
 use crate::secure::error::DecodeError;
 use crate::secure::frame::{MAX_FRAME_BYTES, MAX_PAYLOAD_TYPE, MAX_STR_BYTES};
 
-/// witan's envelope signature context.
+/// Pure-PQC v2 envelope signature context (`SHA3-512`).
+pub const SIG_CTX_MESSAGE_PQC: &[u8] = b"WITAN_GOSSIP_MESSAGE_PQC_V2";
+/// Hybrid v1 envelope signature context (`SHA-256`).
 pub const SIG_CTX_MESSAGE: &[u8] = b"WITAN_GOSSIP_MESSAGE_V1";
 /// ML-DSA-65 public key length.
 pub const SIG_PK_LEN: usize = 1952;
@@ -41,11 +20,11 @@ pub const MAX_OUTER_BYTES: usize = MAX_FRAME_BYTES + 16 * 1024;
 const MAX_PK_BYTES: usize = 4096;
 const MAX_SIG_BYTES: usize = 8192;
 
-/// Decoded witan envelope.
+/// Decoded witan envelope (`version == 2` `PurePqc` or `version == 1` `Hybrid`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OuterEnvelope {
     pub version: u8,
-    pub message_id: [u8; 32],
+    pub message_id: CryptoDigest,
     pub sender_node_id: String,
     pub sender_public_key: Vec<u8>,
     pub payload_type: u8,
@@ -57,12 +36,40 @@ pub struct OuterEnvelope {
     pub ttl: u8,
 }
 
-/// witan `message_id = SHA-256(payload_type_byte ‖ payload)`.
-pub fn compute_message_id(payload_type: u8, payload: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update([payload_type]);
-    h.update(payload);
-    h.finalize().into()
+/// Pure-PQC v2 `message_id = SHA3-512(payload_type_byte ‖ payload)` (`64` bytes).
+pub fn compute_message_id_pqc(payload_type: u8, payload: &[u8]) -> [u8; 64] {
+    sha3_512_concat(&[&[payload_type], payload])
+}
+
+/// Hybrid v1 `message_id = SHA-256(payload_type_byte ‖ payload)` (`32` bytes).
+#[cfg(feature = "hybrid")]
+pub fn compute_message_id_hybrid(payload_type: u8, payload: &[u8]) -> [u8; 32] {
+    crate::profile::sha256_concat(&[&[payload_type], payload])
+}
+
+/// Profile-dispatched `message_id`.
+pub fn compute_message_id_for(profile: CryptoProfile, payload_type: u8, payload: &[u8]) -> CryptoDigest {
+    match profile {
+        CryptoProfile::PurePqc => CryptoDigest::Sha3_512(compute_message_id_pqc(payload_type, payload)),
+        #[cfg(feature = "hybrid")]
+        CryptoProfile::Hybrid => CryptoDigest::Sha256(compute_message_id_hybrid(payload_type, payload)),
+        #[cfg(not(feature = "hybrid"))]
+        CryptoProfile::Hybrid => CryptoDigest::Sha3_512(compute_message_id_pqc(payload_type, payload)),
+    }
+}
+
+/// Default (`PurePqc` `SHA3-512`) outer `message_id`.
+pub fn compute_message_id(payload_type: u8, payload: &[u8]) -> CryptoDigest {
+    CryptoDigest::Sha3_512(compute_message_id_pqc(payload_type, payload))
+}
+
+/// Returns the ML-DSA-65 context string for outer envelope `version`.
+pub fn sig_ctx_for_outer_version(version: u8) -> Option<&'static [u8]> {
+    match version {
+        2 => Some(SIG_CTX_MESSAGE_PQC),
+        1 => Some(SIG_CTX_MESSAGE),
+        _ => None,
+    }
 }
 
 /// `0x00 ‖ len(ctx) ‖ ctx ‖ msg` (witan's hand-rolled framing). `ctx.len() ≤ 255`.
@@ -77,10 +84,16 @@ pub fn tagged_message(ctx: &[u8], msg: &[u8]) -> Vec<u8> {
 }
 
 impl OuterEnvelope {
-    /// `message_id ‖ payload_type_byte ‖ payload`.
+    /// Returns the [`CryptoProfile`] implied by `self.version`.
+    pub const fn profile(&self) -> Option<CryptoProfile> {
+        CryptoProfile::from_wire_version(self.version)
+    }
+
+    /// `message_id_bytes ‖ payload_type_byte ‖ payload`.
     pub fn signing_input(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(33 + self.payload.len());
-        v.extend_from_slice(&self.message_id);
+        let id = self.message_id.as_bytes();
+        let mut v = Vec::with_capacity(id.len() + 1 + self.payload.len());
+        v.extend_from_slice(id);
         v.push(self.payload_type);
         v.extend_from_slice(&self.payload);
         v
@@ -88,8 +101,9 @@ impl OuterEnvelope {
 
     /// Encode in witan's bincode layout.
     pub fn encode(&self) -> Vec<u8> {
+        let id = self.message_id.as_bytes();
         let mut out = Vec::with_capacity(
-            1 + 32
+            1 + id.len()
                 + 8
                 + self.sender_node_id.len()
                 + 8
@@ -103,7 +117,7 @@ impl OuterEnvelope {
                 + 1,
         );
         out.push(self.version);
-        out.extend_from_slice(&self.message_id);
+        out.extend_from_slice(id);
         put_bytes(&mut out, self.sender_node_id.as_bytes());
         put_bytes(&mut out, &self.sender_public_key);
         out.extend_from_slice(&u32::from(self.payload_type).to_le_bytes());
@@ -121,7 +135,12 @@ impl OuterEnvelope {
         }
         let mut r = Reader::new(bytes);
         let version = r.u8()?;
-        let message_id = r.array::<32>()?;
+        let message_id = match version {
+            2 => CryptoDigest::Sha3_512(r.array::<64>()?),
+            #[cfg(feature = "hybrid")]
+            1 => CryptoDigest::Sha256(r.array::<32>()?),
+            _ => return Err(DecodeError::UnsupportedVersion(version)),
+        };
         let sender_node_id = r.string(MAX_STR_BYTES)?;
         let sender_public_key = r.bytes(MAX_PK_BYTES)?.to_vec();
         let pt = r.u32()?;
@@ -149,9 +168,6 @@ impl OuterEnvelope {
 }
 
 /// Return a copy of `envelope` with the (unsigned) `ttl` replaced.
-///
-/// The envelope is fully decoded first, so garbage is never "patched". No signed field
-/// is touched: `ttl` is the very last byte of the witan layout.
 pub fn with_ttl(envelope: &[u8], ttl: u8) -> Result<Vec<u8>, DecodeError> {
     OuterEnvelope::decode(envelope)?;
     let mut v = envelope.to_vec();
@@ -168,7 +184,7 @@ mod tests {
     fn sample() -> OuterEnvelope {
         let payload = b"payload".to_vec();
         OuterEnvelope {
-            version: 1,
+            version: 2,
             message_id: compute_message_id(0, &payload),
             sender_node_id: "n".into(),
             sender_public_key: vec![7; 16],
@@ -196,7 +212,7 @@ mod tests {
     #[test]
     fn payload_type_is_four_bytes() {
         let b = sample().encode();
-        let off = 1 + 32 + 8 + 1 + 8 + 16;
+        let off = 1 + 64 + 8 + 1 + 8 + 16;
         assert_eq!(&b[off..off + 4], &[0, 0, 0, 0]);
     }
 

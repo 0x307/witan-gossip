@@ -1,11 +1,8 @@
-//! Bounded LRU + TTL seen-cache keyed by frame `message_id` (spec §8.4 step 8, W4 fix).
-//!
-//! * Entries expire `ttl_ms` after insertion (default 60 s = 2 × the 30 s replay window,
-//!   aligned with witan's `dedup_cache_secs` and the 120 s JetStream window).
-//! * Capacity is bounded; when full the least-recently-used entry is evicted.
-//! * Inserted on **send** and on **receive** (after the whole pipeline passed).
+//! Bounded LRU + TTL seen-cache keyed by frame `message_id` ([`CryptoDigest`]).
 
 use std::collections::{BTreeMap, HashMap};
+
+use crate::profile::CryptoDigest;
 
 /// Default entry lifetime.
 pub const DEFAULT_SEEN_TTL_MS: u64 = 60_000;
@@ -18,14 +15,14 @@ struct Entry {
     tick: u64,
 }
 
-/// See module docs.
+/// Bounded LRU + TTL seen-cache.
 #[derive(Debug)]
 pub struct SeenCache {
     capacity: usize,
     ttl_ms: u64,
     tick: u64,
-    map: HashMap<[u8; 32], Entry>,
-    lru: BTreeMap<u64, [u8; 32]>,
+    map: HashMap<CryptoDigest, Entry>,
+    lru: BTreeMap<u64, CryptoDigest>,
 }
 
 impl SeenCache {
@@ -51,28 +48,29 @@ impl SeenCache {
         now_ms.saturating_sub(e.inserted_ms) <= self.ttl_ms
     }
 
-    /// `true` if `id` was inserted and has not expired. A hit refreshes the LRU position
-    /// (not the TTL); an expired entry is dropped.
-    pub fn contains(&mut self, id: &[u8; 32], now_ms: u64) -> bool {
-        let Some(e) = self.map.get(id).copied() else {
+    /// `true` if `id` was inserted and has not expired.
+    pub fn contains(&mut self, id: impl Into<CryptoDigest>, now_ms: u64) -> bool {
+        let id = id.into();
+        let Some(e) = self.map.get(&id).copied() else {
             return false;
         };
         if !self.fresh(&e, now_ms) {
             self.lru.remove(&e.tick);
-            self.map.remove(id);
+            self.map.remove(&id);
             return false;
         }
         self.tick += 1;
         self.lru.remove(&e.tick);
-        self.lru.insert(self.tick, *id);
-        if let Some(m) = self.map.get_mut(id) {
+        self.lru.insert(self.tick, id);
+        if let Some(m) = self.map.get_mut(&id) {
             m.tick = self.tick;
         }
         true
     }
 
     /// Insert (or re-insert, resetting the TTL). Evicts the LRU entry when full.
-    pub fn insert(&mut self, id: [u8; 32], now_ms: u64) {
+    pub fn insert(&mut self, id: impl Into<CryptoDigest>, now_ms: u64) {
+        let id = id.into();
         if let Some(old) = self.map.remove(&id) {
             self.lru.remove(&old.tick);
         }
@@ -95,10 +93,10 @@ impl SeenCache {
         );
     }
 
-    /// Drop every expired entry (call periodically, e.g. from a heartbeat).
+    /// Drop every expired entry.
     pub fn purge_expired(&mut self, now_ms: u64) {
         let ttl = self.ttl_ms;
-        let dead: Vec<[u8; 32]> = self
+        let dead: Vec<CryptoDigest> = self
             .map
             .iter()
             .filter(|(_, e)| now_ms.saturating_sub(e.inserted_ms) > ttl)
@@ -125,30 +123,30 @@ mod tests {
     #[test]
     fn ttl_expiry() {
         let mut c = SeenCache::new(8, 100);
-        c.insert([1; 32], 1000);
-        assert!(c.contains(&[1; 32], 1100));
-        assert!(!c.contains(&[1; 32], 1101));
+        c.insert([1u8; 64], 1000);
+        assert!(c.contains([1u8; 64], 1100));
+        assert!(!c.contains([1u8; 64], 1101));
         assert!(c.is_empty());
     }
 
     #[test]
     fn lru_eviction_respects_touch() {
         let mut c = SeenCache::new(2, 10_000);
-        c.insert([1; 32], 0);
-        c.insert([2; 32], 0);
-        assert!(c.contains(&[1; 32], 1)); // touch 1 -> 2 becomes LRU
-        c.insert([3; 32], 2);
-        assert!(c.contains(&[1; 32], 3));
-        assert!(!c.contains(&[2; 32], 3));
-        assert!(c.contains(&[3; 32], 3));
+        c.insert([1u8; 64], 0);
+        c.insert([2u8; 64], 0);
+        assert!(c.contains([1u8; 64], 1));
+        c.insert([3u8; 64], 2);
+        assert!(c.contains([1u8; 64], 3));
+        assert!(!c.contains([2u8; 64], 3));
+        assert!(c.contains([3u8; 64], 3));
         assert_eq!(c.len(), 2);
     }
 
     #[test]
     fn purge() {
         let mut c = SeenCache::new(8, 10);
-        c.insert([1; 32], 0);
-        c.insert([2; 32], 100);
+        c.insert([1u8; 64], 0);
+        c.insert([2u8; 64], 100);
         c.purge_expired(105);
         assert_eq!(c.len(), 1);
     }

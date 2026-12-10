@@ -383,9 +383,7 @@ fn main() -> Result<()> {
     println!("[ 17 ] Stable-id key rotation …");
 
     let seed = |n: u8| -> (Vec<u8>, Vec<u8>) {
-        let mut kem = vec![n; 32];
-        kem.extend(vec![n.wrapping_add(100); 64]);
-        (kem, vec![n.wrapping_add(200); 32])
+        (vec![n.wrapping_add(100); 64], vec![n.wrapping_add(200); 32])
     };
     let config_for = |n: u8| {
         let (kem, sig) = seed(n);

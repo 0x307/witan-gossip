@@ -1,43 +1,47 @@
-//! Host-side quorum: k-of-n ack collection (witan exposes no ack API, W7).
-//!
-//! An ack is an ordinary [`crate::secure::SecureFrame`] published on
-//! `erend.{network}.control.quorum.reply.{message_id_hex}.{node_id}` whose body is an
-//! [`AckBody`] naming the acknowledged `message_id`. Because it is a frame, it has already
-//! gone through the whole pipeline (witan signature, admission, epoch, time window, subject
-//! binding, replay, dedup) before [`QuorumTracker::record_ack`] sees it – the tracker only
-//! accepts [`crate::secure::Delivered`], which cannot be constructed outside the pipeline.
-//!
-//! The tracker adds: subject ⇄ target binding, body ⇄ target binding, membership of the
-//! admitted set the quorum was opened over, and **one vote per signer**.
+//! Host-side quorum: k-of-n ack collection (`PurePqc` v2 `64`-byte `SHA3-512` & `Hybrid` v1 `32`-byte `SHA-256`).
 
 use std::collections::{BTreeSet, HashSet};
 
+use crate::profile::CryptoDigest;
 use crate::secure::codec::Reader;
 use crate::secure::error::{DecodeError, QuorumError};
 use crate::secure::metrics::{Event, Metrics, NoopMetrics};
 use crate::secure::node::Delivered;
 use crate::secure::subject_bind::quorum_reply_subject;
 
-/// `AckBody` version.
-pub const ACK_VERSION: u8 = 1;
+/// Pure-PQC v2 `AckBody` version (`64`-byte `SHA3-512` `message_id`).
+pub const ACK_VERSION_PQC: u8 = 2;
+/// Transitional hybrid v1 `AckBody` version (`32`-byte `SHA-256` `message_id`).
+pub const ACK_VERSION_HYBRID: u8 = 1;
+/// Default `AckBody` version (`PurePqc` v2).
+pub const ACK_VERSION: u8 = ACK_VERSION_PQC;
 /// Verdict byte meaning "acknowledged".
 pub const VERDICT_ACK: u8 = 1;
 
-/// Body of an ack frame: `version(1) ‖ message_id(32) ‖ verdict(1)` = 34 bytes.
+/// Body of an ack frame:
+/// - v2 `PurePqc`: `2u8 ‖ message_id(64) ‖ VERDICT_ACK(1)` = `66` bytes.
+/// - v1 `Hybrid`: `1u8 ‖ message_id(32) ‖ VERDICT_ACK(1)` = `34` bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckBody {
-    pub message_id: [u8; 32],
+    pub message_id: CryptoDigest,
 }
 
 impl AckBody {
-    pub fn new(message_id: [u8; 32]) -> Self {
-        Self { message_id }
+    pub fn new(message_id: impl Into<CryptoDigest>) -> Self {
+        Self {
+            message_id: message_id.into(),
+        }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = Vec::with_capacity(34);
-        v.push(ACK_VERSION);
-        v.extend_from_slice(&self.message_id);
+        let id = self.message_id.as_bytes();
+        let version = match self.message_id {
+            CryptoDigest::Sha3_512(_) => ACK_VERSION_PQC,
+            CryptoDigest::Sha256(_) => ACK_VERSION_HYBRID,
+        };
+        let mut v = Vec::with_capacity(2 + id.len());
+        v.push(version);
+        v.extend_from_slice(id);
         v.push(VERDICT_ACK);
         v
     }
@@ -45,10 +49,12 @@ impl AckBody {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         let v = r.u8()?;
-        if v != ACK_VERSION {
-            return Err(DecodeError::UnsupportedVersion(v));
-        }
-        let message_id = r.array::<32>()?;
+        let message_id = match v {
+            ACK_VERSION_PQC => CryptoDigest::Sha3_512(r.array::<64>()?),
+            #[cfg(feature = "hybrid")]
+            ACK_VERSION_HYBRID => CryptoDigest::Sha256(r.array::<32>()?),
+            _ => return Err(DecodeError::UnsupportedVersion(v)),
+        };
         if r.u8()? != VERDICT_ACK {
             return Err(DecodeError::InvalidValue("verdict"));
         }
@@ -95,7 +101,7 @@ pub struct QuorumStatus {
 /// Collects acks for one message.
 pub struct QuorumTracker<M: Metrics = NoopMetrics> {
     network: String,
-    target: [u8; 32],
+    target: CryptoDigest,
     admitted: HashSet<String>,
     required: usize,
     acks: BTreeSet<String>,
@@ -106,7 +112,7 @@ pub struct QuorumTracker<M: Metrics = NoopMetrics> {
 impl<M: Metrics> core::fmt::Debug for QuorumTracker<M> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("QuorumTracker")
-            .field("target", &hex::encode(self.target))
+            .field("target", &self.target.to_hex())
             .field("required", &self.required)
             .field("n", &self.admitted.len())
             .field("count", &self.acks.len())
@@ -118,7 +124,7 @@ impl QuorumTracker<NoopMetrics> {
     /// Open a quorum for `target` over the admitted set `admitted`.
     pub fn new(
         network: &str,
-        target: [u8; 32],
+        target: impl Into<CryptoDigest>,
         admitted: impl IntoIterator<Item = String>,
         threshold: Threshold,
     ) -> Result<Self, QuorumError> {
@@ -129,7 +135,7 @@ impl QuorumTracker<NoopMetrics> {
 impl<M: Metrics> QuorumTracker<M> {
     pub fn with_metrics(
         network: &str,
-        target: [u8; 32],
+        target: impl Into<CryptoDigest>,
         admitted: impl IntoIterator<Item = String>,
         threshold: Threshold,
         metrics: M,
@@ -138,7 +144,7 @@ impl<M: Metrics> QuorumTracker<M> {
         let required = threshold.required(admitted.len())?;
         Ok(Self {
             network: network.to_string(),
-            target,
+            target: target.into(),
             admitted,
             required,
             acks: BTreeSet::new(),
@@ -147,7 +153,7 @@ impl<M: Metrics> QuorumTracker<M> {
         })
     }
 
-    pub fn target(&self) -> &[u8; 32] {
+    pub fn target(&self) -> &CryptoDigest {
         &self.target
     }
 
@@ -172,9 +178,7 @@ impl<M: Metrics> QuorumTracker<M> {
         self.acks.iter()
     }
 
-    /// Count the local node's own vote. A node never receives its own frames through the
-    /// pipeline (they are in the seen-cache from `publish`, so the echo is a duplicate),
-    /// hence the collector registers itself explicitly.
+    /// Count the local node's own vote.
     pub fn record_self(&mut self, local_node_id: &str) -> Result<QuorumStatus, QuorumError> {
         if !self.admitted.contains(local_node_id) {
             return Err(QuorumError::NotAdmitted);
@@ -218,20 +222,16 @@ impl<M: Metrics> QuorumTracker<M> {
 
     fn record_inner(&mut self, d: &Delivered) -> Result<QuorumStatus, QuorumError> {
         let signer = &d.frame.sender_node_id;
-        // 1. subject must be exactly this signer's reply subject for the target.
-        if d.frame.subject != quorum_reply_subject(&self.network, &self.target, signer) {
+        if d.frame.subject != quorum_reply_subject(&self.network, self.target, signer) {
             return Err(QuorumError::WrongSubject);
         }
-        // 2. body must ack the same message.
         let body = AckBody::decode(&d.frame.body).map_err(QuorumError::BadBody)?;
         if body.message_id != self.target {
             return Err(QuorumError::WrongMessage);
         }
-        // 3. signer must be in the admitted set the quorum was opened over.
         if !self.admitted.contains(signer) {
             return Err(QuorumError::NotAdmitted);
         }
-        // 4. one vote per signer.
         if !self.acks.insert(signer.clone()) {
             return Err(QuorumError::DuplicateAck);
         }
@@ -262,18 +262,18 @@ mod tests {
 
     #[test]
     fn ack_body_round_trip_and_strict() {
-        let b = AckBody::new([7; 32]);
+        let b = AckBody::new([7u8; 64]);
         let e = b.encode();
-        assert_eq!(e.len(), 34);
+        assert_eq!(e.len(), 66);
         assert_eq!(AckBody::decode(&e), Ok(b));
         let mut t = e.clone();
         t.push(0);
         assert_eq!(AckBody::decode(&t), Err(DecodeError::TrailingBytes));
         let mut v = e.clone();
-        v[0] = 2;
-        assert_eq!(AckBody::decode(&v), Err(DecodeError::UnsupportedVersion(2)));
+        v[0] = 99;
+        assert_eq!(AckBody::decode(&v), Err(DecodeError::UnsupportedVersion(99)));
         let mut w = e;
-        w[33] = 0;
+        w[65] = 0;
         assert!(AckBody::decode(&w).is_err());
         assert!(AckBody::decode(&[]).is_err());
     }

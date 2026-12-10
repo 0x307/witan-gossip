@@ -4,25 +4,31 @@
 use std::collections::HashSet;
 
 use witan::secure::error::Error;
-use witan::secure::frame::{MAX_HOP_LIMIT, MAX_PAYLOAD_TYPE};
+use witan::secure::frame::{FRAME_VERSION_PQC, MAX_HOP_LIMIT, MAX_PAYLOAD_TYPE};
 use witan::secure::outer::OuterEnvelope;
 use witan::secure::quorum::AckBody;
 use witan::secure::replay::ReplayWindow;
 use witan::secure::seen::SeenCache;
 use witan::secure::SecureFrame;
+use witan::CryptoDigest;
 use proptest::prelude::*;
 
 fn token() -> impl Strategy<Value = String> {
     "[A-Za-z0-9_.-]{0,40}"
 }
 
+fn arb_digest64() -> impl Strategy<Value = CryptoDigest> {
+    (any::<[u8; 32]>(), any::<[u8; 32]>())
+        .prop_map(|(lo, hi)| CryptoDigest::from_halves_64(lo, hi))
+}
+
 fn arb_frame() -> impl Strategy<Value = SecureFrame> {
     (
         (token(), token(), token(), 0u8..=MAX_PAYLOAD_TYPE, token()),
         (
-            any::<[u8; 32]>(),
+            arb_digest64(),
             token(),
-            any::<[u8; 32]>(),
+            arb_digest64(),
             any::<[u8; 16]>(),
         ),
         (
@@ -37,17 +43,17 @@ fn arb_frame() -> impl Strategy<Value = SecureFrame> {
         .prop_map(
             |(
                 (network, epoch, subject, payload_type, sender_node_id),
-                (sender_sig_pk_sha256, key_epoch, credential_digest, boot_id),
+                (sender_sig_pk_digest, key_epoch, credential_digest, boot_id),
                 (seq, created_at_ms, not_after_ms, hop_limit, enc),
                 body,
             )| SecureFrame {
-                frame_version: 1,
+                frame_version: FRAME_VERSION_PQC,
                 network,
                 epoch,
                 subject,
                 payload_type,
                 sender_node_id,
-                sender_sig_pk_sha256,
+                sender_sig_pk_digest,
                 key_epoch,
                 credential_digest,
                 boot_id,
@@ -111,11 +117,11 @@ proptest! {
 
     #[test]
     fn outer_round_trip_and_canonical(
-        id in any::<[u8; 32]>(), node in token(), pk in proptest::collection::vec(any::<u8>(), 0..64),
+        id in arb_digest64(), node in token(), pk in proptest::collection::vec(any::<u8>(), 0..64),
         pt in 0u8..=4, payload in proptest::collection::vec(any::<u8>(), 0..128),
         sig in proptest::collection::vec(any::<u8>(), 0..64), ts in any::<u64>(), ttl in any::<u8>(),
     ) {
-        let e = OuterEnvelope { version: 1, message_id: id, sender_node_id: node, sender_public_key: pk,
+        let e = OuterEnvelope { version: 2, message_id: id, sender_node_id: node, sender_public_key: pk,
             payload_type: pt, payload, signature: sig, timestamp_unix_ms: ts, ttl };
         let b = e.encode();
         prop_assert_eq!(OuterEnvelope::decode(&b).unwrap(), e);
@@ -129,7 +135,7 @@ proptest! {
     }
 
     #[test]
-    fn ack_body_canonical(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+    fn ack_body_canonical(bytes in proptest::collection::vec(any::<u8>(), 0..96)) {
         if let Ok(a) = AckBody::decode(&bytes) {
             prop_assert_eq!(a.encode(), bytes);
         }
@@ -177,7 +183,7 @@ proptest! {
             prop_assert!(c.len() <= cap);
         }
         for i in order.iter().rev().take(cap) {
-            prop_assert!(c.contains(&[*i; 32], 1_000));
+            prop_assert!(c.contains([*i; 32], 1_000));
         }
     }
 }

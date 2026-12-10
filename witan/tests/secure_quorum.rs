@@ -13,8 +13,8 @@ use common::*;
 
 const PROPOSAL_SUBJECT: &str = "erend.testnet.7.gossip.block-proposal";
 
-fn ack_subject(target: &[u8; 32], who: &str) -> String {
-    quorum_reply_subject(NETWORK, target, who)
+fn ack_subject(target: &witan::CryptoDigest, who: &str) -> String {
+    quorum_reply_subject(NETWORK, *target, who)
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn wp2_quorum_two_thirds_of_admitted_set() {
     assert_eq!((q.n(), q.required()), (5, 4)); // ceil(10/3) = 4
 
     for (i, n) in [&mut n0, &mut n1, &mut n2, &mut n3].into_iter().enumerate() {
-        let ack = n.publish_ack(&target, T0 + 1).unwrap();
+        let ack = n.publish_ack(target, T0 + 1).unwrap();
         assert_eq!(
             ack.frame.subject,
             ack_subject(&target, &format!("node-{i}"))
@@ -58,8 +58,8 @@ fn wp2_quorum_dedups_acks_per_signer() {
     .unwrap();
 
     // two *distinct* ack frames (different seq => different message ids) from the same signer
-    let a1 = n1.publish_ack(&target, T0).unwrap();
-    let a2 = n1.publish_ack(&target, T0 + 1).unwrap();
+    let a1 = n1.publish_ack(target, T0).unwrap();
+    let a2 = n1.publish_ack(target, T0 + 1).unwrap();
     assert_ne!(a1.message_id, a2.message_id);
     let d1 = collector
         .receive(&a1.envelope, &a1.frame.subject, T0 + 2)
@@ -72,7 +72,7 @@ fn wp2_quorum_dedups_acks_per_signer() {
     assert_eq!(q.count(), 1);
     assert!(!q.reached());
     // a second signer completes the quorum
-    let b = n0.publish_ack(&target, T0).unwrap();
+    let b = n0.publish_ack(target, T0).unwrap();
     let db = collector
         .receive(&b.envelope, &b.frame.subject, T0 + 2)
         .unwrap();
@@ -83,7 +83,7 @@ fn wp2_quorum_dedups_acks_per_signer() {
 fn wp2_quorum_rejects_wrong_message_subject_and_unadmitted_signer() {
     let [mut n0, mut n1, mut n2, _n3, mut collector] = default_net::<5>();
     let target = n0.publish(PROPOSAL_SUBJECT, b"b", T0).unwrap().message_id;
-    let other = [0x42u8; 32];
+    let other = witan::CryptoDigest::from([0x42u8; 64]);
     let mut q = QuorumTracker::new(
         NETWORK,
         target,
@@ -95,14 +95,14 @@ fn wp2_quorum_rejects_wrong_message_subject_and_unadmitted_signer() {
     assert_eq!(q.required(), 3);
 
     // ack for a different message: its reply subject names the other id
-    let wrong = n1.publish_ack(&other, T0).unwrap();
+    let wrong = n1.publish_ack(other, T0).unwrap();
     let d = collector
         .receive(&wrong.envelope, &wrong.frame.subject, T0 + 1)
         .unwrap();
     assert_eq!(q.record_ack(&d), Err(QuorumError::WrongSubject));
 
     // correct subject but the signed body acks another message
-    let mut f = n1.publish_ack(&target, T0).unwrap().frame;
+    let mut f = n1.publish_ack(target, T0).unwrap().frame;
     f.seq = 77;
     f.body = AckBody::new(other).encode();
     let d = collector
@@ -111,7 +111,7 @@ fn wp2_quorum_rejects_wrong_message_subject_and_unadmitted_signer() {
     assert_eq!(q.record_ack(&d), Err(QuorumError::WrongMessage));
 
     // garbage ack body
-    let mut f = n1.publish_ack(&target, T0).unwrap().frame;
+    let mut f = n1.publish_ack(target, T0).unwrap().frame;
     f.seq = 78;
     f.body = b"nope".to_vec();
     let d = collector
@@ -129,7 +129,7 @@ fn wp2_quorum_rejects_wrong_message_subject_and_unadmitted_signer() {
     assert_eq!(q.record_ack(&d), Err(QuorumError::WrongSubject));
 
     // valid ack, but signer not in the admitted set of this quorum
-    let a = n2.publish_ack(&target, T0).unwrap();
+    let a = n2.publish_ack(target, T0).unwrap();
     let d = collector
         .receive(&a.envelope, &a.frame.subject, T0 + 1)
         .unwrap();
@@ -144,7 +144,7 @@ fn wp2_pipeline_blocks_forged_ack_subjects_and_unadmitted_ackers() {
     let target = n0.publish(PROPOSAL_SUBJECT, b"b", T0).unwrap().message_id;
 
     // node-1 tries to vote in node-2's name: subject node token != signed sender
-    let mut f = n1.publish_ack(&target, T0).unwrap().frame;
+    let mut f = n1.publish_ack(target, T0).unwrap().frame;
     f.seq = 5;
     f.subject = ack_subject(&target, "node-2");
     let r = collector.receive(&resign(&mut n1, &f, T0, 8), &f.subject, T0 + 1);
@@ -155,7 +155,7 @@ fn wp2_pipeline_blocks_forged_ack_subjects_and_unadmitted_ackers() {
 
     // an acker the collector does not admit
     collector.admission_mut().remove("node-1");
-    let a = n1.publish_ack(&target, T0).unwrap();
+    let a = n1.publish_ack(target, T0).unwrap();
     assert!(matches!(
         collector.receive(&a.envelope, &a.frame.subject, T0 + 1),
         Err(Error::Unadmitted(_))
@@ -174,7 +174,7 @@ fn wp2_quorum_counts_own_vote_once() {
     )
     .unwrap();
     // the proposer's own ack echoed by the broker is a duplicate for the pipeline …
-    let own = n0.publish_ack(&target, T0).unwrap();
+    let own = n0.publish_ack(target, T0).unwrap();
     assert_eq!(
         n0.receive(&own.envelope, &own.frame.subject, T0 + 1),
         Err(Error::DuplicateMessage)
@@ -183,7 +183,7 @@ fn wp2_quorum_counts_own_vote_once() {
     assert_eq!(q.record_self("node-0").unwrap().count, 1);
     assert_eq!(q.record_self("node-0"), Err(QuorumError::DuplicateAck));
     assert_eq!(q.record_self("stranger"), Err(QuorumError::NotAdmitted));
-    let a = n1.publish_ack(&target, T0).unwrap();
+    let a = n1.publish_ack(target, T0).unwrap();
     let d = n0.receive(&a.envelope, &a.frame.subject, T0 + 1).unwrap();
     assert!(q.record_ack(&d).unwrap().reached);
 }
@@ -192,13 +192,13 @@ fn wp2_quorum_counts_own_vote_once() {
 fn wp2_quorum_threshold_validation_and_metrics() {
     use std::sync::Arc;
     assert!(matches!(
-        QuorumTracker::new(NETWORK, [0; 32], Vec::<String>::new(), Threshold::TwoThirds),
+        QuorumTracker::new(NETWORK, [0u8; 64], Vec::<String>::new(), Threshold::TwoThirds),
         Err(QuorumError::EmptyAdmittedSet)
     ));
     assert!(matches!(
         QuorumTracker::new(
             NETWORK,
-            [0; 32],
+            [0u8; 64],
             ["a".to_string(), "b".to_string()],
             Threshold::AtLeast(3)
         ),
@@ -217,7 +217,7 @@ fn wp2_quorum_threshold_validation_and_metrics() {
     )
     .unwrap();
     for n in [&mut n0, &mut n1] {
-        let a = n.publish_ack(&target, T0).unwrap();
+        let a = n.publish_ack(target, T0).unwrap();
         let d = collector
             .receive(&a.envelope, &a.frame.subject, T0 + 1)
             .unwrap();

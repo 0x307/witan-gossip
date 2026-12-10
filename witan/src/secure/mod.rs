@@ -23,7 +23,12 @@ pub mod subject_bind;
 pub use binding::{AdmissionPolicy, StaticAllowList};
 pub use crypto::{EnvelopeSigner, EnvelopeVerifier, OuterSignatureVerifier};
 pub use error::{AdmissionError, CryptoError, DecodeError, Error, QuorumError};
-pub use frame::{sig_pk_fingerprint, SecureFrame};
+#[cfg(feature = "hybrid")]
+pub use frame::sig_pk_fingerprint_hybrid;
+pub use frame::{
+    sig_pk_fingerprint, sig_pk_fingerprint_for, sig_pk_fingerprint_pqc, SecureFrame,
+    FRAME_VERSION, FRAME_VERSION_HYBRID, FRAME_VERSION_PQC,
+};
 pub use historical::{
     AsOfQuery, HistoricalAdmission, HistoricalConfig, HistoricalError, HistoricalFrame,
     HistoricalStats, HistoricalVerifier, StreamPosition,

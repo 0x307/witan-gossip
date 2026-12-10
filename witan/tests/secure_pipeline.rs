@@ -33,7 +33,7 @@ fn wp2_happy_path_deliver() {
     assert_eq!(d.frame.sender_node_id, "node-0");
     assert_eq!(d.ttl, 8);
     assert_eq!(d.hops_taken(), 0);
-    assert_eq!(p.nats_msg_id().len(), 64);
+    assert_eq!(p.nats_msg_id().len(), 128);
     assert_eq!(b.metrics().get("delivered"), 1);
     assert_eq!(a.metrics().get("published"), 1);
 }
@@ -99,8 +99,8 @@ fn wp2_tampered_each_signed_field_is_rejected() {
             Box::new(|f| f.sender_node_id = "node-1".into()),
         ),
         (
-            "sender_sig_pk_sha256",
-            Box::new(|f| f.sender_sig_pk_sha256[0] ^= 1),
+            "sender_sig_pk_digest",
+            Box::new(|f| f.sender_sig_pk_digest[0] ^= 1),
         ),
         ("key_epoch", Box::new(|f| f.key_epoch = "k2".into())),
         (
@@ -339,7 +339,7 @@ fn w5_unadmitted_signer_is_rejected() {
         Err(Error::Unadmitted(AdmissionError::NotAdmitted))
     );
     // registered with a different key hash
-    b.admission_mut().allow("node-2", [9; 32], None);
+    b.admission_mut().allow("node-2", [9u8; 64], None);
     assert_eq!(
         b.receive(&p.envelope, SUBJECT_TX, NOW),
         Err(Error::Unadmitted(AdmissionError::KeyMismatch))
@@ -416,7 +416,13 @@ fn w5_signer_sender_mismatch_is_rejected() {
 fn wp2_admission_source_down_fails_closed() {
     struct Down;
     impl AdmissionPolicy for Down {
-        fn admit(&self, _: &str, _: &[u8; 32], _: &str, _: u64) -> Result<(), AdmissionError> {
+        fn admit(
+            &self,
+            _: &str,
+            _: &witan::CryptoDigest,
+            _: &str,
+            _: u64,
+        ) -> Result<(), AdmissionError> {
             Err(AdmissionError::Unavailable)
         }
         fn admitted_nodes(&self) -> Vec<String> {
@@ -677,22 +683,32 @@ fn sg12_malformed_inputs_never_panic_or_deliver() {
     assert!(b.receive(&t, SUBJECT_TX, NOW).is_err());
 
     // validly signed but structurally bad frames
-    let mut f = p.frame.clone();
-    f.frame_version = 2;
+    let valid_bytes = p.frame.encode().unwrap();
+    let sign_raw = |a: &mut TestNode, raw: &[u8]| {
+        use witan::secure::EnvelopeSigner;
+        a.crypto_mut()
+            .sign_envelope(p.frame.payload_type, raw, T0, 8)
+            .unwrap()
+    };
+    let mut bad_ver = valid_bytes.clone();
+    bad_ver[0] = 99;
     assert_eq!(
-        b.receive(&resign(&mut a, &f, T0, 8), SUBJECT_TX, NOW),
-        Err(Error::UnsupportedFrameVersion(2))
+        b.receive(&sign_raw(&mut a, &bad_ver), SUBJECT_TX, NOW),
+        Err(Error::UnsupportedFrameVersion(99))
     );
-    let mut f = p.frame.clone();
-    f.hop_limit = 0;
+    // Locate hop_limit and enc right before the u64 body length + "x" (9 trailing bytes)
+    let hop_offset = valid_bytes.len() - 9 - 2;
+    let enc_offset = valid_bytes.len() - 9 - 1;
+    let mut bad_hop = valid_bytes.clone();
+    bad_hop[hop_offset] = 0;
     assert_eq!(
-        b.receive(&resign(&mut a, &f, T0, 8), SUBJECT_TX, NOW),
+        b.receive(&sign_raw(&mut a, &bad_hop), SUBJECT_TX, NOW),
         Err(Error::FrameDecode(DecodeError::InvalidValue("hop_limit")))
     );
-    let mut f = p.frame.clone();
-    f.enc = 2;
+    let mut bad_enc = valid_bytes;
+    bad_enc[enc_offset] = 2;
     assert_eq!(
-        b.receive(&resign(&mut a, &f, T0, 8), SUBJECT_TX, NOW),
+        b.receive(&sign_raw(&mut a, &bad_enc), SUBJECT_TX, NOW),
         Err(Error::FrameDecode(DecodeError::InvalidValue("enc")))
     );
     // a signed payload that is not a frame at all

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::GossipError;
+use crate::profile::CryptoProfile;
 
 /// Configuration for the gossip component.
 ///
@@ -52,6 +53,15 @@ pub struct GossipConfig {
 
     /// Default TTL hop count for new envelopes. Default: 8.
     pub default_ttl: Option<u8>,
+
+    /// Cryptographic hash/KDF/MAC profile. Default: [`CryptoProfile::PurePqc`] (`SHA3-512` + `SHAKE-256`).
+    #[serde(default)]
+    pub crypto_profile: Option<CryptoProfile>,
+
+    /// When running under [`CryptoProfile::PurePqc`], whether to also accept incoming v1 `Hybrid`
+    /// (`SHA-256` / `HKDF-SHA256`) envelopes and handshakes during migration. Default: `false`.
+    #[serde(default)]
+    pub accept_hybrid_bridge: Option<bool>,
 }
 
 /// Resolved configuration with all defaults applied.
@@ -70,6 +80,8 @@ pub struct ResolvedConfig {
     pub quorum_fraction: f64,
     pub replay_window_ms: u64,
     pub default_ttl: u8,
+    pub crypto_profile: CryptoProfile,
+    pub accept_hybrid_bridge: bool,
 }
 
 impl GossipConfig {
@@ -133,6 +145,13 @@ impl GossipConfig {
             ));
         }
 
+        let crypto_profile = self.crypto_profile.unwrap_or(CryptoProfile::PurePqc);
+        crypto_profile.ensure_compiled()?;
+        let accept_hybrid_bridge = self.accept_hybrid_bridge.unwrap_or(false);
+        if accept_hybrid_bridge {
+            CryptoProfile::Hybrid.ensure_compiled()?;
+        }
+
         Ok(ResolvedConfig {
             node_id_override: self.node_id,
             kem_seed,
@@ -147,6 +166,8 @@ impl GossipConfig {
             quorum_fraction,
             replay_window_ms: self.replay_window_ms.unwrap_or(30_000),
             default_ttl: self.default_ttl.unwrap_or(8),
+            crypto_profile,
+            accept_hybrid_bridge,
         })
     }
 }

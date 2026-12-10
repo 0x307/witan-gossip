@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::profile::CryptoDigest;
+
 // ── Magic Byte Constants ──────────────────────────────────────────────────────
 
 /// Identifies a HandshakeProbe message.
@@ -19,17 +21,29 @@ pub const HANDSHAKE_FINISH_MAGIC: &[u8] = b"WITAN_GOSSIP_HANDSHAKE_FINISH_V1";
 /// Identifies a HandshakeFinishAck message.
 pub const HANDSHAKE_FINISH_ACK_MAGIC: &[u8] = b"WITAN_GOSSIP_HANDSHAKE_FINISH_ACK_V1";
 
-/// ML-DSA-65 context for handshake transcript signatures.
+/// ML-DSA-65 context for hybrid v1 handshake transcript signatures.
 pub const SIG_CTX_HANDSHAKE: &[u8] = b"WITAN_GOSSIP_HANDSHAKE_V1";
 
-/// ML-DSA-65 context for gossip envelope signatures.
+/// ML-DSA-65 context for pure-PQC v2 (`SHA3-512` / `SHAKE-256`) handshake transcript signatures.
+pub const SIG_CTX_HANDSHAKE_PQC: &[u8] = b"WITAN_GOSSIP_HANDSHAKE_PQC_V2";
+
+/// ML-DSA-65 context for hybrid v1 gossip envelope signatures.
 pub const SIG_CTX_MESSAGE: &[u8] = b"WITAN_GOSSIP_MESSAGE_V1";
+
+/// ML-DSA-65 context for pure-PQC v2 (`SHA3-512`) gossip envelope signatures.
+pub const SIG_CTX_MESSAGE_PQC: &[u8] = b"WITAN_GOSSIP_MESSAGE_PQC_V2";
 
 /// ML-DSA-65 context for node identity claims.
 pub const SIG_CTX_NODE_ID: &[u8] = b"WITAN_NODE_IDENTITY_V1";
 
-/// HKDF info string for pure ML-KEM-768 session key derivation.
+/// HKDF info string for hybrid v1 ML-KEM-768 session key derivation.
 pub const HKDF_INFO_SESSION: &[u8] = b"witan-ml-kem-768-v2";
+
+/// FIPS 202 `SHAKE-256` domain label for pure-PQC v2 ML-KEM-768 session ID derivation.
+pub const SHAKE256_DOMAIN_SESSION: &[u8] = b"WITAN_ML_KEM_768_SESSION_KDF_PQC_V2";
+
+/// FIPS 202 `SHAKE-256` domain label for pure-PQC v2 server handshake MACs.
+pub const SHAKE256_DOMAIN_SERVER_MAC: &[u8] = b"WITAN_HANDSHAKE_SERVER_MAC_PQC_V2";
 
 // ── PayloadType ───────────────────────────────────────────────────────────────
 
@@ -80,13 +94,13 @@ impl PayloadType {
 /// Field order is fixed and must not change without a version bump.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GossipEnvelope {
-    /// Protocol version. Always 1 for this implementation.
+    /// Protocol version: `2` for `CryptoProfile::PurePqc` (default), `1` for `CryptoProfile::Hybrid`.
     pub version: u8,
 
-    /// SHA-256(payload_type_byte || payload). 32 bytes.
-    pub message_id: [u8; 32],
+    /// Message digest: `SHA3-512` (`64` bytes) for v2 `PurePqc`, `SHA-256` (`32` bytes) for v1 `Hybrid`.
+    pub message_id: CryptoDigest,
 
-    /// Node identity string. Format: SHA-256(kem_pk || sig_pk) as lowercase hex.
+    /// Node identity string (`128`-char hex `SHA3-512` for `PurePqc`, `64`-char hex `SHA-256` for `Hybrid`).
     pub sender_node_id: String,
 
     /// ML-DSA-65 public key of the sender. 1952 bytes.
@@ -293,24 +307,20 @@ pub struct HandshakeFinishAck {
     /// Magic bytes: b"WITAN_GOSSIP_HANDSHAKE_FINISH_ACK_V1" (36 bytes)
     pub magic: Vec<u8>,
 
-    /// Protocol version. Always 1.
+    /// Protocol version: `2` for `CryptoProfile::PurePqc` (default), `1` for `CryptoProfile::Hybrid`.
     pub version: u8,
 
-    /// Derived session ID (64-char hex).
-    /// Computed via HKDF-SHA256 over shared_secret + nonces + ciphertext + node_id.
+    /// Derived session ID (`128`-char hex `SHAKE-256` in v2 `PurePqc`, `64`-char hex `HKDF-SHA256` in v1 `Hybrid`).
     pub session_id: String,
 
-    /// SHA-256 of the full handshake transcript.
-    /// transcript = probe_bytes || ack_bytes || finish_bytes
-    pub transcript_hash: [u8; 32],
+    /// Transcript hash (`SHA3-512` `64` bytes in v2 `PurePqc`, `SHA-256` `32` bytes in v1 `Hybrid`).
+    pub transcript_hash: CryptoDigest,
 
-    /// HMAC-SHA256(shared_secret_32b, transcript_hash).
-    /// Proves server holds the shared secret.
-    pub server_mac: [u8; 32],
+    /// Server MAC (`SHAKE-256` `64` bytes in v2 `PurePqc`, `HMAC-SHA256` `32` bytes in v1 `Hybrid`).
+    pub server_mac: CryptoDigest,
 
-    /// ML-DSA-65 signature over transcript_hash.
-    /// Context: b"WITAN_GOSSIP_HANDSHAKE_V1"
-    /// Signed with server's sig_keypair.
+    /// ML-DSA-65 signature over `transcript_hash.as_bytes()`.
+    /// Context: `SIG_CTX_HANDSHAKE_PQC` (v2) or `SIG_CTX_HANDSHAKE` (v1).
     /// Size: 3309 bytes.
     pub transcript_signature: Vec<u8>,
 

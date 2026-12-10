@@ -18,6 +18,7 @@
 //! witan only knows payload types 0‥4, so every control-plane frame rides on type 4
 //! (`PeerDiscovery`); the *subject* is what distinguishes them.
 
+use crate::profile::CryptoDigest;
 use crate::secure::error::Error;
 use crate::secure::frame::SecureFrame;
 
@@ -131,10 +132,15 @@ pub fn gossip_subject(network: &str, epoch: &str, payload_type: u8) -> Option<St
 }
 
 /// `erend.{network}.control.quorum.reply.{message_id_hex}.{node_id}`.
-pub fn quorum_reply_subject(network: &str, message_id: &[u8; 32], node_id: &str) -> String {
+pub fn quorum_reply_subject(
+    network: &str,
+    message_id: impl Into<CryptoDigest>,
+    node_id: &str,
+) -> String {
+    let id = message_id.into();
     format!(
         "{SUBJECT_PREFIX}.{network}.control.quorum.reply.{}.{node_id}",
-        hex::encode(message_id)
+        id.to_hex()
     )
 }
 
@@ -214,7 +220,7 @@ mod tests {
         assert_eq!(s, "erend.net.9.gossip.finality-vote");
         assert_eq!(parse(&s).unwrap().payload_type(), 2);
         assert!(gossip_subject("net", "9", 4).is_none());
-        let q = quorum_reply_subject("net", &[0xab; 32], "me");
+        let q = quorum_reply_subject("net", [0xab; 32], "me");
         assert!(matches!(
             parse(&q).unwrap().kind,
             SubjectKind::QuorumReply { .. }

@@ -56,7 +56,7 @@ fn main() {
                 let parsed: serde_json::Value =
                     serde_json::from_str(&json).expect("node identity JSON is invalid");
                 let node_id = parsed["node_id"].as_str().unwrap_or("");
-                if node_id.len() == 64 && node_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                if node_id.len() == 128 && node_id.chars().all(|c| c.is_ascii_hexdigit()) {
                     pass(3, &format!("node_id = {node_id}"), &mut passed);
                 } else {
                     fail(3, &format!("invalid node_id: \"{node_id}\""), &mut failed);
@@ -71,7 +71,7 @@ fn main() {
     {
         match gossip_publish(PayloadType::Transaction as u8, b"tx-payload-data") {
             Ok(msg_id) => {
-                if msg_id.len() == 32 {
+                if msg_id.len() == 64 {
                     pass(4, &format!("msg_id = {}", hex::encode(msg_id)), &mut passed);
                 } else {
                     fail(4, &format!("msg_id wrong length: {}", msg_id.len()), &mut failed);
@@ -86,7 +86,7 @@ fn main() {
     {
         match gossip_publish(PayloadType::BlockProposal as u8, b"block-proposal-data") {
             Ok(msg_id) => {
-                if msg_id.len() == 32 {
+                if msg_id.len() == 64 {
                     pass(5, &format!("msg_id = {}", hex::encode(msg_id)), &mut passed);
                 } else {
                     fail(5, &format!("msg_id wrong length: {}", msg_id.len()), &mut failed);
@@ -101,7 +101,7 @@ fn main() {
     {
         match gossip_publish(PayloadType::FinalityVote as u8, b"finality-vote-data") {
             Ok(msg_id) => {
-                if msg_id.len() == 32 {
+                if msg_id.len() == 64 {
                     pass(6, &format!("msg_id = {}", hex::encode(msg_id)), &mut passed);
                 } else {
                     fail(6, &format!("msg_id wrong length: {}", msg_id.len()), &mut failed);
@@ -116,7 +116,7 @@ fn main() {
     {
         match gossip_publish(PayloadType::StateSync as u8, b"state-sync-data") {
             Ok(msg_id) => {
-                if msg_id.len() == 32 {
+                if msg_id.len() == 64 {
                     pass(7, &format!("msg_id = {}", hex::encode(msg_id)), &mut passed);
                 } else {
                     fail(7, &format!("msg_id wrong length: {}", msg_id.len()), &mut failed);
@@ -131,7 +131,7 @@ fn main() {
     {
         match gossip_publish(PayloadType::PeerDiscovery as u8, b"peer-discovery-data") {
             Ok(msg_id) => {
-                if msg_id.len() == 32 {
+                if msg_id.len() == 64 {
                     pass(8, &format!("msg_id = {}", hex::encode(msg_id)), &mut passed);
                 } else {
                     fail(8, &format!("msg_id wrong length: {}", msg_id.len()), &mut failed);
@@ -172,7 +172,7 @@ fn main() {
                     let parsed: serde_json::Value =
                         serde_json::from_str(&json).expect("decoded JSON is invalid");
                     let version = parsed["version"].as_u64().unwrap_or(0);
-                    if version == 1 {
+                    if version == 2 {
                         pass(10, &format!("decoded envelope version={version}"), &mut passed);
                     } else {
                         fail(10, &format!("unexpected version: {version}"), &mut failed);
@@ -418,7 +418,7 @@ fn main() {
     let new_node_id = {
         match gossip_rotate_keys() {
             Ok(new_id) => {
-                if new_id.len() == 64 && new_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                if new_id.len() == 128 && new_id.chars().all(|c| c.is_ascii_hexdigit()) {
                     pass(19, &format!("new node_id = {new_id}"), &mut passed);
                     new_id
                 } else {
@@ -441,7 +441,7 @@ fn main() {
                 let parsed: serde_json::Value =
                     serde_json::from_str(&json).expect("node identity JSON is invalid");
                 let current_id = parsed["node_id"].as_str().unwrap_or("");
-                if current_id.len() == 64 && current_id.chars().all(|c| c.is_ascii_hexdigit()) {
+                if current_id.len() == 128 && current_id.chars().all(|c| c.is_ascii_hexdigit()) {
                     if !new_node_id.is_empty() && current_id == new_node_id {
                         pass(
                             20,

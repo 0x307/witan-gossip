@@ -1,38 +1,12 @@
-//! [`SecureNode`]: the publish / receive / forward pipeline.
-//!
-//! # Receive pipeline (normative order; first failure ⇒ typed [`Error`], never delivered)
-//!
-//! | # | Step | Error |
-//! |---|------|-------|
-//! | 0 | outer size gate | `EnvelopeTooLarge` |
-//! | 1 | outer witan verify (`EnvelopeVerifier`) | `OuterVerifyFailed`, `HopLimitExceeded` (outer ttl 0) |
-//! | 2 | decode outer, size-gate payload, decode `SecureFrame` | `OuterMalformed`, `FrameTooLarge`, `FrameDecode`, `UnsupportedFrameVersion` |
-//! | 3 | signer key ⇄ frame sender, then admission | `SignerKeyMismatch`, `SenderIdMismatch`, `OuterPayloadTypeMismatch`, `Unadmitted` |
-//! | 4 | network, epoch | `NetworkMismatch`, `EpochMismatch` |
-//! | 5 | signed two-sided time window | `LifetimeInvalid`, `Expired`, `FutureDated`, `Stale` |
-//! | 6 | subject binding | `SubjectMismatch`, `SubjectInvalid`, `SubjectBindingViolation` |
-//! | 7 | hop limit (outer ttl ≤ signed hop_limit) | `HopLimitExceeded` |
-//! | 8 | replay window per `(sender, boot_id)` | `SeqZero`, `ReplayedSeq`, `SeqOutOfWindow`, `StaleBoot` |
-//! | 9 | seen-cache | `DuplicateMessage` |
-//! | 10| commit (replay window + seen-cache) and deliver | – |
-//!
-//! State is only mutated in step 10, after every check passed.
-//!
-//! # Hop handling
-//!
-//! Re-forwarders must not touch signed fields. The unsigned witan `ttl` is the hop counter:
-//! the publisher sets `ttl = hop_limit` (signed, inside the frame); each forwarder lowers
-//! it by one with [`SecureNode::forward`]; receivers reject `ttl == 0` or `ttl > hop_limit`
-//! (a relay cannot *raise* the budget beyond what the signer authorised). A frame with
-//! `ttl == 1` is still delivered but is not forwarded any further.
+//! [`SecureNode`]: the publish / receive / forward pipeline (`PurePqc` v2 `SHA3-512` default & `Hybrid` v1 `SHA-256` bridge).
 
-use sha2::{Digest, Sha256};
-
+use crate::profile::{CryptoDigest, CryptoProfile};
 use crate::secure::binding::AdmissionPolicy;
 use crate::secure::crypto::{EnvelopeSigner, EnvelopeVerifier};
 use crate::secure::error::{CryptoError, DecodeError, Error};
 use crate::secure::frame::{
-    SecureFrame, ENC_PLAINTEXT, FRAME_VERSION, MAX_BODY_BYTES, MAX_FRAME_BYTES, MAX_HOP_LIMIT,
+    sig_pk_fingerprint_for, SecureFrame, ENC_PLAINTEXT, MAX_BODY_BYTES, MAX_FRAME_BYTES,
+    MAX_HOP_LIMIT, MAX_STR_BYTES,
 };
 use crate::secure::metrics::{Event, Metrics, NoopMetrics};
 use crate::secure::outer::{with_ttl, OuterEnvelope, MAX_OUTER_BYTES};
@@ -40,7 +14,7 @@ use crate::secure::replay::ReplayTracker;
 use crate::secure::seen::{SeenCache, DEFAULT_SEEN_CAPACITY, DEFAULT_SEEN_TTL_MS};
 use crate::secure::subject_bind::{self, SubjectKind};
 
-/// Node configuration (defaults follow spec §8).
+/// Node configuration (defaults to [`CryptoProfile::PurePqc`]).
 #[derive(Debug, Clone)]
 pub struct NodeConfig {
     /// Local network name (must equal `frame.network`).
@@ -49,13 +23,17 @@ pub struct NodeConfig {
     pub epoch: String,
     /// Sender's `key_epoch` placed in published frames.
     pub key_epoch: String,
-    /// SHA-256 of the erand-nats credential used for the NATS connection.
-    pub credential_digest: [u8; 32],
-    /// Signed hop limit for published frames (`1..=16`, default 8 = witan's default ttl).
+    /// Cryptographic profile (`PurePqc` v2 `SHA3-512` by default, or `Hybrid` v1 `SHA-256`).
+    pub crypto_profile: CryptoProfile,
+    /// Whether to also accept incoming v1 `Hybrid` frames when `crypto_profile == PurePqc`.
+    pub accept_hybrid_bridge: bool,
+    /// Digest (`SHA3-512` `64`B in `PurePqc`, `SHA-256` `32`B in `Hybrid`) of the `erand-nats` credential.
+    pub credential_digest: CryptoDigest,
+    /// Signed hop limit for published frames (`1..=16`, default 8).
     pub hop_limit: u8,
     /// Lifetime of published frames (`not_after = created_at + this`), default 60 s.
     pub frame_lifetime_ms: u64,
-    /// Largest accepted `not_after − created_at`, default 120 000 (JetStream window).
+    /// Largest accepted `not_after − created_at`, default 120 000.
     pub max_lifetime_ms: u64,
     /// Past side of the time window: `now − created_at ≤` this. Default 30 000.
     pub replay_window_ms: u64,
@@ -85,7 +63,9 @@ impl NodeConfig {
             network: network.into(),
             epoch: epoch.into(),
             key_epoch: "ephemeral-runtime".into(),
-            credential_digest: [0; 32],
+            crypto_profile: CryptoProfile::PurePqc,
+            accept_hybrid_bridge: false,
+            credential_digest: CryptoDigest::zero_pqc(),
             hop_limit: 8,
             frame_lifetime_ms: 60_000,
             max_lifetime_ms: 120_000,
@@ -101,18 +81,28 @@ impl NodeConfig {
             seen_ttl_ms: DEFAULT_SEEN_TTL_MS,
         }
     }
+
+    /// Sets `crypto_profile` and adjusts an all-zero placeholder `credential_digest` to match.
+    pub fn with_crypto_profile(mut self, profile: CryptoProfile) -> Self {
+        self.crypto_profile = profile;
+        if self.credential_digest.as_bytes().iter().all(|&b| b == 0) {
+            self.credential_digest = CryptoDigest::zero_for(profile);
+        }
+        self
+    }
+
+    /// Opts into accepting v1 `Hybrid` frames while publishing v2 `PurePqc` frames.
+    pub fn with_accept_hybrid_bridge(mut self, accept: bool) -> Self {
+        self.accept_hybrid_bridge = accept;
+        self
+    }
 }
 
 /// The credential-derived part of a node's published identity (WP5).
-///
-/// `key_epoch` is the **subject's** key epoch (spec §17: the epoch of the signing key the
-/// credential names, *not* the issuer's); `credential_digest` is `SHA-256` of the credential the
-/// node connects with. `valid_until_ms` is the credential expiry: once `now ≥ valid_until_ms`
-/// publishing fails closed with [`Error::IdentityExpired`] until the binding is updated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityBinding {
     pub key_epoch: String,
-    pub credential_digest: [u8; 32],
+    pub credential_digest: CryptoDigest,
     pub valid_until_ms: Option<u64>,
 }
 
@@ -122,9 +112,9 @@ pub struct IdentityBinding {
 pub struct Delivered {
     pub frame: SecureFrame,
     /// Frame-level id (seen-cache / ack / `Nats-Msg-Id` key).
-    pub message_id: [u8; 32],
-    /// witan's outer id `SHA-256(payload_type ‖ bincode(frame))`.
-    pub wire_message_id: [u8; 32],
+    pub message_id: CryptoDigest,
+    /// witan's outer id (`SHA3-512` `64`B in v2, `SHA-256` `32`B in v1).
+    pub wire_message_id: CryptoDigest,
     /// Remaining hop budget (outer, unsigned `ttl`) at delivery.
     pub ttl: u8,
 }
@@ -141,18 +131,18 @@ impl Delivered {
 pub struct Published {
     /// Bytes to put on the wire (a witan `GossipEnvelope`).
     pub envelope: Vec<u8>,
-    pub message_id: [u8; 32],
+    pub message_id: CryptoDigest,
     pub frame: SecureFrame,
 }
 
 impl Published {
     /// `Nats-Msg-Id` header value (`hex(message_id)`).
     pub fn nats_msg_id(&self) -> String {
-        hex::encode(self.message_id)
+        self.message_id.to_hex()
     }
 }
 
-/// See module docs.
+/// Publish / receive / forward pipeline state machine.
 pub struct SecureNode<C, A, M = NoopMetrics> {
     crypto: C,
     admission: A,
@@ -171,6 +161,7 @@ impl<C, A, M> core::fmt::Debug for SecureNode<C, A, M> {
         f.debug_struct("SecureNode")
             .field("network", &self.cfg.network)
             .field("epoch", &self.cfg.epoch)
+            .field("crypto_profile", &self.cfg.crypto_profile)
             .field("next_seq", &self.next_seq)
             .finish_non_exhaustive()
     }
@@ -186,10 +177,15 @@ impl<C, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
     pub fn with_metrics(
         crypto: C,
         admission: A,
-        cfg: NodeConfig,
+        mut cfg: NodeConfig,
         boot_id: [u8; 16],
         metrics: M,
     ) -> Self {
+        if cfg.credential_digest.profile() != cfg.crypto_profile
+            && cfg.credential_digest.as_bytes().iter().all(|&b| b == 0)
+        {
+            cfg.credential_digest = CryptoDigest::zero_for(cfg.crypto_profile);
+        }
         let replay = ReplayTracker::new(cfg.seq_window, cfg.max_seq_gap, cfg.max_tracked_senders);
         let seen = SeenCache::new(cfg.seen_capacity, cfg.seen_ttl_ms);
         Self {
@@ -218,15 +214,15 @@ impl<C, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         }
     }
 
-    /// **Hot update** of `key_epoch` / `credential_digest` (and the publish deadline) after a
-    /// credential refresh or rotation (WP5). Everything else — `boot_id`, `seq`, replay window,
-    /// seen-cache — is kept, so receivers see one unbroken, strictly increasing sequence: no
-    /// frame is dropped or re-ordered by the swap. `&mut self` makes it atomic with respect to
-    /// `publish` (the dispatcher holds the node behind one mutex). Backwards compatible: a node
-    /// that never calls it behaves exactly as before.
+    /// **Hot update** of `key_epoch` / `credential_digest` (and the publish deadline).
     pub fn update_identity_binding(&mut self, binding: IdentityBinding) -> Result<(), Error> {
-        if binding.key_epoch.is_empty() || binding.key_epoch.len() > 256 {
-            return Err(Error::InvalidPublish("key_epoch must be 1..=256 bytes"));
+        if binding.key_epoch.is_empty() || binding.key_epoch.len() > MAX_STR_BYTES {
+            return Err(Error::InvalidPublish("key_epoch length out of range"));
+        }
+        if binding.credential_digest.profile() != self.cfg.crypto_profile {
+            return Err(Error::InvalidPublish(
+                "credential_digest profile does not match node crypto_profile",
+            ));
         }
         self.cfg.key_epoch = binding.key_epoch;
         self.cfg.credential_digest = binding.credential_digest;
@@ -269,8 +265,7 @@ impl<C, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         self.next_seq
     }
 
-    /// Start publishing at `seq` instead of 1 (WP4 durable high-water mark after a restart that
-    /// re-uses a `boot_id`). Only ever moves **forward**; `0` is invalid.
+    /// Start publishing at `seq` instead of 1. Only ever moves **forward**; `0` is invalid.
     pub fn set_next_seq(&mut self, seq: u64) -> Result<(), Error> {
         if seq == 0 || seq < self.next_seq {
             return Err(Error::InvalidPublish(
@@ -286,9 +281,7 @@ impl<C, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         self.seen.purge_expired(now_ms);
     }
 
-    /// Prepare a received envelope for forwarding: lowers the unsigned `ttl` by one and
-    /// leaves every signed byte untouched. Requires the [`Delivered`] proof, so only
-    /// envelopes that passed the pipeline can be relayed.
+    /// Prepare a received envelope for forwarding: lowers the unsigned `ttl` by one.
     pub fn forward(&self, delivered: &Delivered, envelope: &[u8]) -> Result<Vec<u8>, Error> {
         if delivered.ttl <= 1 {
             self.metrics.record(Event::ForwardDropped);
@@ -306,11 +299,7 @@ impl<C, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
 // ── publish ──────────────────────────────────────────────────────────────────────────
 
 impl<C: EnvelopeSigner, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
-    /// **Signing-key rotation** (WP5): atomically replace the signer *and* the identity
-    /// binding. The `node_id` must not change (the logical id is stable across key rotations,
-    /// spec §17); `boot_id`/`seq`/replay/seen state are kept, so the sequence continues
-    /// seamlessly under the new key. Returns the old signer so the caller can retire (zeroize)
-    /// it after the receivers' grace window.
+    /// **Signing-key rotation** (WP5): atomically replace the signer *and* the identity binding.
     pub fn rotate_identity(&mut self, crypto: C, binding: IdentityBinding) -> Result<C, Error> {
         if crypto.node_id() != self.crypto.node_id() {
             return Err(Error::InvalidPublish("rotation must keep the node id"));
@@ -325,9 +314,7 @@ impl<C: EnvelopeSigner, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         Ok(core::mem::replace(&mut self.crypto, crypto))
     }
 
-    /// Build, sign and "send" a frame on `subject`. Inserts the message id into the
-    /// seen-cache (so the node's own frame echoed back by the broker is dropped as a
-    /// duplicate).
+    /// Build, sign and publish a frame on `subject`.
     pub fn publish(&mut self, subject: &str, body: &[u8], now_ms: u64) -> Result<Published, Error> {
         let r = self.publish_inner(subject, body, now_ms);
         if let Err(e) = &r {
@@ -342,6 +329,11 @@ impl<C: EnvelopeSigner, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         body: &[u8],
         now_ms: u64,
     ) -> Result<Published, Error> {
+        if !self.cfg.crypto_profile.is_compiled() {
+            return Err(Error::InvalidPublish(
+                "hybrid crypto_profile requires the `hybrid` Cargo feature",
+            ));
+        }
         if self.valid_until_ms.is_some_and(|t| now_ms >= t) {
             self.metrics.record(Event::IdentityExpired);
             return Err(Error::IdentityExpired);
@@ -375,19 +367,29 @@ impl<C: EnvelopeSigner, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         if self.cfg.hop_limit == 0 || self.cfg.hop_limit > MAX_HOP_LIMIT {
             return Err(Error::InvalidPublish("hop_limit out of range"));
         }
+        let profile = self.cfg.crypto_profile;
+        let credential_digest = if self.cfg.credential_digest.profile() == profile {
+            self.cfg.credential_digest
+        } else if self.cfg.credential_digest.as_bytes().iter().all(|&b| b == 0) {
+            CryptoDigest::zero_for(profile)
+        } else {
+            return Err(Error::InvalidPublish(
+                "credential_digest profile does not match node crypto_profile",
+            ));
+        };
         let seq = self.next_seq;
         let next = seq.checked_add(1).ok_or(Error::SeqExhausted)?;
 
         let frame = SecureFrame {
-            frame_version: FRAME_VERSION,
+            frame_version: profile.wire_version(),
             network: self.cfg.network.clone(),
             epoch: self.cfg.epoch.clone(),
             subject: subject.to_string(),
             payload_type: parsed.payload_type(),
             sender_node_id: self.crypto.node_id().to_string(),
-            sender_sig_pk_sha256: Sha256::digest(self.crypto.sig_public_key()).into(),
+            sender_sig_pk_digest: sig_pk_fingerprint_for(profile, self.crypto.sig_public_key()),
             key_epoch: self.cfg.key_epoch.clone(),
-            credential_digest: self.cfg.credential_digest,
+            credential_digest,
             boot_id: self.boot_id,
             seq,
             created_at_ms: now_ms,
@@ -415,10 +417,15 @@ impl<C: EnvelopeSigner, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
     }
 
     /// Publish an ack for `target` on `erend.{net}.control.quorum.reply.{id}.{me}`.
-    pub fn publish_ack(&mut self, target: &[u8; 32], now_ms: u64) -> Result<Published, Error> {
+    pub fn publish_ack(
+        &mut self,
+        target: impl Into<CryptoDigest>,
+        now_ms: u64,
+    ) -> Result<Published, Error> {
+        let target = target.into();
         let subject =
             subject_bind::quorum_reply_subject(&self.cfg.network, target, self.crypto.node_id());
-        let body = crate::secure::quorum::AckBody::new(*target).encode();
+        let body = crate::secure::quorum::AckBody::new(target).encode();
         self.publish(&subject, &body, now_ms)
     }
 }
@@ -440,7 +447,6 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
             }
             Err(e) => {
                 self.metrics.record(Event::Rejected(e.code()));
-                // the reason behind `unadmitted_signer` (metrics only; the rejection is unchanged)
                 if let Error::Unadmitted(a) = &e {
                     self.metrics.record(Event::AdmissionRejected(a.code()));
                 }
@@ -463,7 +469,7 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
             });
         }
 
-        // 1. outer witan verification (signature, id integrity, witan's own checks)
+        // 1. outer witan verification
         self.crypto
             .verify_envelope(envelope, now_ms)
             .map_err(|e| match e {
@@ -474,7 +480,7 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
                 other => Error::OuterVerifyFailed(other),
             })?;
 
-        // 2. decode outer, size-gate, decode frame
+        // 2. decode outer, size-gate, decode frame, enforce profile match & policy
         let outer = OuterEnvelope::decode(envelope).map_err(Error::OuterMalformed)?;
         if outer.payload.len() > self.cfg.max_frame_bytes {
             return Err(Error::FrameTooLarge {
@@ -487,10 +493,21 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
                 DecodeError::UnsupportedVersion(v) => Error::UnsupportedFrameVersion(v),
                 other => Error::FrameDecode(other),
             })?;
+        let Some(frame_profile) = frame.profile() else {
+            return Err(Error::UnsupportedFrameVersion(frame.frame_version));
+        };
+        if outer.profile() != Some(frame_profile)
+            || !self
+                .cfg
+                .crypto_profile
+                .accepts(frame_profile, self.cfg.accept_hybrid_bridge)
+        {
+            return Err(Error::UnsupportedFrameVersion(frame.frame_version));
+        }
 
         // 3. signer ⇄ sender binding, then admission
-        let fingerprint: [u8; 32] = Sha256::digest(&outer.sender_public_key).into();
-        if fingerprint != frame.sender_sig_pk_sha256 {
+        let fingerprint = sig_pk_fingerprint_for(frame_profile, &outer.sender_public_key);
+        if fingerprint != frame.sender_sig_pk_digest {
             return Err(Error::SignerKeyMismatch);
         }
         if outer.sender_node_id != frame.sender_node_id {
@@ -523,7 +540,7 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
             });
         }
 
-        // 5. signed, two-sided time window (the *signed* timestamps are authoritative)
+        // 5. signed, two-sided time window
         let life = frame.not_after_ms.checked_sub(frame.created_at_ms);
         if life.is_none_or(|l| l > self.cfg.max_lifetime_ms) {
             return Err(Error::LifetimeInvalid);
@@ -545,7 +562,7 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
         // 6. subject binding
         subject_bind::check_binding(&frame, delivered_subject)?;
 
-        // 7. hop limit: unsigned ttl may only count down from the signed limit
+        // 7. hop limit
         if outer.ttl == 0 || outer.ttl > frame.hop_limit {
             return Err(Error::HopLimitExceeded {
                 ttl: outer.ttl,
@@ -563,7 +580,7 @@ impl<C: EnvelopeVerifier, A: AdmissionPolicy, M: Metrics> SecureNode<C, A, M> {
 
         // 9. seen-cache
         let message_id = frame.message_id();
-        if self.seen.contains(&message_id, now_ms) {
+        if self.seen.contains(message_id, now_ms) {
             return Err(Error::DuplicateMessage);
         }
 

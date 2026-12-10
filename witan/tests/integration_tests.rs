@@ -31,8 +31,8 @@ fn ensure_gossip_init() {
 fn test_node_identity_generate() {
     let identity = NodeIdentity::generate("test").expect("generate failed");
 
-    // node_id must be 64-char hex (SHA-256 = 32 bytes = 64 hex chars)
-    assert_eq!(identity.node_id.len(), 64, "node_id must be 64 hex chars");
+    // node_id must be 128-char hex (PurePqc SHA3-512 = 64 bytes = 128 hex chars)
+    assert_eq!(identity.node_id.len(), 128, "node_id must be 128 hex chars");
     assert!(
         identity.node_id.chars().all(|c| c.is_ascii_hexdigit()),
         "node_id must be lowercase hex"
@@ -77,8 +77,8 @@ fn test_node_identity_from_seeds() {
         "node_id must be deterministic from seeds"
     );
 
-    // node_id must be 64-char hex
-    assert_eq!(id1.node_id.len(), 64);
+    // node_id must be 128-char hex (PurePqc SHA3-512)
+    assert_eq!(id1.node_id.len(), 128);
 }
 
 // ── Test 3: Sign and verify ───────────────────────────────────────────────────
@@ -131,11 +131,16 @@ fn test_envelope_roundtrip() {
     let parsed: serde_json::Value =
         serde_json::from_str(&json_str).expect("decoded JSON is invalid");
 
-    // Verify fields
-    assert_eq!(parsed["version"], 1, "version must be 1");
+    // Verify fields (PurePqc v2 default)
+    assert_eq!(parsed["version"], 2, "default PurePqc version must be 2");
     assert!(
         parsed["message_id"].is_array(),
         "message_id must be an array"
+    );
+    assert_eq!(
+        parsed["message_id"].as_array().unwrap().len(),
+        64,
+        "PurePqc message_id must be 64 bytes (SHA3-512)"
     );
     assert!(
         parsed["sender_node_id"].is_string(),
@@ -143,8 +148,8 @@ fn test_envelope_roundtrip() {
     );
     assert_eq!(
         parsed["sender_node_id"].as_str().unwrap().len(),
-        64,
-        "sender_node_id must be 64 hex chars"
+        128,
+        "sender_node_id must be 128 hex chars"
     );
     assert_eq!(parsed["ttl"], 8, "default ttl must be 8");
 
@@ -179,6 +184,8 @@ fn test_envelope_replay_detection() {
         quorum_fraction: None,
         replay_window_ms: Some(30_000),
         default_ttl: None,
+        crypto_profile: None,
+        accept_hybrid_bridge: None,
     }
     .resolve()
     .expect("resolve failed");
@@ -230,7 +237,7 @@ fn test_dedup_cache() {
 
     // Not yet inserted → not a duplicate
     assert!(
-        !cache.is_duplicate(&message_id, now_ms),
+        !cache.is_duplicate(message_id, now_ms),
         "fresh message must not be duplicate"
     );
 
@@ -239,14 +246,14 @@ fn test_dedup_cache() {
 
     // Immediately after insert → is a duplicate
     assert!(
-        cache.is_duplicate(&message_id, now_ms),
+        cache.is_duplicate(message_id, now_ms),
         "just-inserted message must be duplicate"
     );
 
     // After TTL expires (now_ms + 1001ms > ttl of 1000ms)
     let after_ttl_ms = now_ms + 1_001;
     assert!(
-        !cache.is_duplicate(&message_id, after_ttl_ms),
+        !cache.is_duplicate(message_id, after_ttl_ms),
         "expired message must not be duplicate"
     );
 
@@ -267,34 +274,34 @@ fn test_quorum_tracker() {
 
     // 0 acks → no quorum
     assert!(
-        !tracker.has_quorum(&message_id, total_peers),
+        !tracker.has_quorum(message_id, total_peers),
         "0 acks must not reach quorum"
     );
 
     // 1 ack → no quorum
-    tracker.record_ack(&message_id, "peer-1");
+    tracker.record_ack(message_id, "peer-1");
     assert!(
-        !tracker.has_quorum(&message_id, total_peers),
+        !tracker.has_quorum(message_id, total_peers),
         "1 ack must not reach quorum"
     );
 
     // 2 acks → no quorum (need 3)
-    tracker.record_ack(&message_id, "peer-2");
+    tracker.record_ack(message_id, "peer-2");
     assert!(
-        !tracker.has_quorum(&message_id, total_peers),
+        !tracker.has_quorum(message_id, total_peers),
         "2 acks must not reach quorum"
     );
 
     // 3 acks → quorum reached
-    tracker.record_ack(&message_id, "peer-3");
+    tracker.record_ack(message_id, "peer-3");
     assert!(
-        tracker.has_quorum(&message_id, total_peers),
+        tracker.has_quorum(message_id, total_peers),
         "3 acks must reach quorum (ceil(0.67 * 4) = 3)"
     );
 
     // Duplicate ack from same peer doesn't double-count
-    tracker.record_ack(&message_id, "peer-1");
-    assert_eq!(tracker.ack_count(&message_id), 3, "duplicate ack must not increase count");
+    tracker.record_ack(message_id, "peer-1");
+    assert_eq!(tracker.ack_count(message_id), 3, "duplicate ack must not increase count");
 }
 
 // ── Test 8: Full handshake simulation ────────────────────────────────────────
@@ -379,13 +386,13 @@ fn test_full_api_integration() {
         serde_json::from_str(&identity_json).expect("identity JSON invalid");
     assert_eq!(
         identity["node_id"].as_str().unwrap().len(),
-        64,
-        "node_id must be 64 hex chars"
+        128,
+        "node_id must be 128 hex chars"
     );
 
     // Publish a message
     let message_id = gossip_publish(0, b"test transaction").expect("gossip_publish failed");
-    assert_eq!(message_id.len(), 32, "message_id must be 32 bytes");
+    assert_eq!(message_id.len(), 64, "PurePqc message_id must be 64 bytes (SHA3-512)");
 
     // Get stats — messages_published must be >= 1
     let stats_json = gossip_get_stats().expect("gossip_get_stats failed");
@@ -483,4 +490,73 @@ fn test_config_parsing() {
     let bad_json = "not json at all";
     let err_json = GossipConfig::from_json(bad_json);
     assert!(err_json.is_err(), "invalid JSON must return error");
+}
+
+#[cfg(feature = "hybrid")]
+#[test]
+fn test_hybrid_bridge_profile_and_strict_pure_pqc_policy() {
+    use witan::{
+        config::GossipConfig,
+        envelope::{build_envelope, decode_envelope, encode_envelope, verify_envelope},
+        handshake::HandshakeManager,
+        identity::NodeIdentity,
+        types::PayloadType,
+        CryptoProfile,
+    };
+
+    let now_ms = witan::current_time_unix_ms();
+    let alice_hybrid =
+        NodeIdentity::generate_with_profile("hybrid-ep", CryptoProfile::Hybrid).unwrap();
+    let bob_hybrid =
+        NodeIdentity::generate_with_profile("hybrid-ep", CryptoProfile::Hybrid).unwrap();
+    assert_eq!(alice_hybrid.node_id.len(), 64, "Hybrid SHA-256 node_id is 64 hex chars");
+
+    // Hybrid v1 envelope rejected by strict PurePqc config, accepted when accept_hybrid_bridge = true
+    let hybrid_env =
+        build_envelope(PayloadType::Transaction, b"bridge-tx", &alice_hybrid, 8, now_ms).unwrap();
+    assert_eq!(hybrid_env.version, 1);
+    assert_eq!(hybrid_env.message_id.len(), 32);
+    let encoded = encode_envelope(&hybrid_env).unwrap();
+    let decoded = decode_envelope(&encoded).unwrap();
+
+    let strict_pqc_cfg = GossipConfig::from_json("{}").unwrap().resolve().unwrap();
+    assert!(
+        verify_envelope(&decoded, &strict_pqc_cfg, now_ms).is_err(),
+        "strict PurePqc must reject v1 Hybrid SHA-256 envelope"
+    );
+
+    let bridge_cfg = GossipConfig::from_json(r#"{"accept_hybrid_bridge": true}"#)
+        .unwrap()
+        .resolve()
+        .unwrap();
+    assert!(verify_envelope(&decoded, &bridge_cfg, now_ms).unwrap());
+
+    // Hybrid v1 handshake rejected by strict PurePqc server, accepted by bridge-enabled PurePqc server
+    let mut alice_hs = HandshakeManager::with_policy(CryptoProfile::Hybrid, true);
+    let mut strict_pqc_server = HandshakeManager::new();
+    let pqc_server_id = NodeIdentity::generate("pqc-ep").unwrap();
+    let probe = alice_hs.build_probe("srv", &alice_hybrid, now_ms).unwrap();
+    assert!(strict_pqc_server
+        .process_incoming("alice", &probe, &pqc_server_id, now_ms)
+        .is_err());
+
+    let mut bob_hs = HandshakeManager::with_policy(CryptoProfile::PurePqc, true);
+    let ack = bob_hs
+        .process_incoming("alice", &probe, &bob_hybrid, now_ms)
+        .unwrap();
+    let finish = alice_hs
+        .process_incoming("srv", &ack, &alice_hybrid, now_ms)
+        .unwrap();
+    let finish_ack = bob_hs
+        .process_incoming("alice", &finish, &bob_hybrid, now_ms)
+        .unwrap();
+    let empty = alice_hs
+        .process_incoming("srv", &finish_ack, &alice_hybrid, now_ms)
+        .unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(
+        alice_hs.get_session("srv").unwrap().session_id,
+        bob_hs.get_session("alice").unwrap().session_id
+    );
+    assert_eq!(alice_hs.get_session("srv").unwrap().session_id.len(), 64);
 }

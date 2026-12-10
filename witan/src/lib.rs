@@ -65,6 +65,7 @@ pub mod error;
 pub mod gossip;
 pub mod handshake;
 pub mod identity;
+pub mod profile;
 pub mod quorum;
 pub mod rotation;
 pub mod secure;
@@ -104,11 +105,15 @@ pub use api::{
 
 pub use config::GossipConfig;
 pub use error::GossipError;
-pub use rotation::{KeyLineage, KeyRotation, SIG_CTX_KEY_POSSESSION, SIG_CTX_KEY_ROTATION};
+pub use profile::{CryptoDigest, CryptoProfile};
+pub use rotation::{
+    key_commitment_pqc, KeyLineage, KeyRotation, SIG_CTX_KEY_POSSESSION, SIG_CTX_KEY_ROTATION,
+};
 pub use types::{
     GossipEnvelope, GossipStats, HandshakeAck, HandshakeFinish, HandshakeFinishAck,
     HandshakeProbe, MessageKind, NodeIdentityPublic, PayloadType, PeerInfo,
     HANDSHAKE_ACK_MAGIC, HANDSHAKE_FINISH_ACK_MAGIC, HANDSHAKE_FINISH_MAGIC,
-    HANDSHAKE_PROBE_MAGIC, HKDF_INFO_SESSION, SIG_CTX_HANDSHAKE, SIG_CTX_MESSAGE,
-    SIG_CTX_NODE_ID,
+    HANDSHAKE_PROBE_MAGIC, HKDF_INFO_SESSION, SHAKE256_DOMAIN_SERVER_MAC,
+    SHAKE256_DOMAIN_SESSION, SIG_CTX_HANDSHAKE, SIG_CTX_HANDSHAKE_PQC, SIG_CTX_MESSAGE,
+    SIG_CTX_MESSAGE_PQC, SIG_CTX_NODE_ID,
 };

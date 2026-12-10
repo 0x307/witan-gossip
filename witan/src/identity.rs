@@ -7,9 +7,9 @@ use pqc_kem::fips203::MlKem768Keypair;
 use pqc_sig::fips204::MlDsa65Keypair;
 use pqc_sig::types::SigPublicKey;
 use rand::rngs::OsRng;
-use sha2::{Digest, Sha256};
 
 use crate::error::GossipError;
+use crate::profile::{sha3_512_concat, CryptoProfile};
 use crate::types::{NodeIdentityPublic, SIG_CTX_HANDSHAKE, SIG_CTX_MESSAGE, SIG_CTX_NODE_ID};
 
 /// Context constants for ML-DSA-65 domain separation.
@@ -19,8 +19,13 @@ pub const CTX_NODE_ID: &[u8] = SIG_CTX_NODE_ID;
 
 /// Node identity: holds live pure-PQC keypairs in memory (`ML-KEM-768` + `ML-DSA-65`).
 pub struct NodeIdentity {
-    /// Deterministic node identifier: `hex(SHA-256(mlkem768_pk_bytes || mldsa65_pk_bytes))`.
+    /// Deterministic node identifier:
+    /// - [`CryptoProfile::PurePqc`] (default): `hex(SHA3-512(mlkem768_pk_bytes || mldsa65_pk_bytes))` (`128` hex chars).
+    /// - [`CryptoProfile::Hybrid`] (opt-in bridge): `hex(SHA-256(mlkem768_pk_bytes || mldsa65_pk_bytes))` (`64` hex chars).
     pub node_id: String,
+
+    /// Cryptographic digest/KDF/MAC profile associated with this identity.
+    pub profile: CryptoProfile,
 
     /// FIPS 203 `ML-KEM-768` keypair from `pqc-kem` (`1184`-byte public key).
     pub kem_keypair: MlKem768Keypair,
@@ -36,14 +41,24 @@ impl std::fmt::Debug for NodeIdentity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NodeIdentity")
             .field("node_id", &self.node_id)
+            .field("profile", &self.profile)
             .field("key_epoch", &self.key_epoch)
             .finish_non_exhaustive()
     }
 }
 
 impl NodeIdentity {
-    /// Generate a new random pure-PQC identity using `OsRng`.
+    /// Generate a new random pure-PQC identity ([`CryptoProfile::PurePqc`]) using `OsRng`.
     pub fn generate(key_epoch: &str) -> Result<Self, GossipError> {
+        Self::generate_with_profile(key_epoch, CryptoProfile::PurePqc)
+    }
+
+    /// Generate a new random identity under the specified [`CryptoProfile`].
+    pub fn generate_with_profile(
+        key_epoch: &str,
+        profile: CryptoProfile,
+    ) -> Result<Self, GossipError> {
+        profile.ensure_compiled()?;
         let mut rng = OsRng;
         let kem_keypair = MlKem768Keypair::generate(&mut rng)
             .map_err(|e| GossipError::IdentityError(format!("KEM keygen failed: {e}")))?;
@@ -52,17 +67,18 @@ impl NodeIdentity {
 
         let kem_pk_bytes = kem_keypair.public_key().bytes;
         let sig_pk_bytes = sig_keypair.public_key().bytes;
-        let node_id = Self::derive_node_id(&kem_pk_bytes, &sig_pk_bytes);
+        let node_id = Self::derive_node_id_for(profile, &kem_pk_bytes, &sig_pk_bytes)?;
 
         Ok(Self {
             node_id,
+            profile,
             kem_keypair,
             sig_keypair,
             key_epoch: key_epoch.to_string(),
         })
     }
 
-    /// Generate deterministically from pure-PQC seeds:
+    /// Generate deterministically from pure-PQC seeds under [`CryptoProfile::PurePqc`]:
     /// - `mlkem_seed`: 64 bytes (`ML-KEM-768` `[d || z]` seed)
     /// - `sig_seed`: 32 bytes (`ML-DSA-65` seed)
     pub fn from_seeds(
@@ -70,6 +86,17 @@ impl NodeIdentity {
         sig_seed: &[u8],
         key_epoch: &str,
     ) -> Result<Self, GossipError> {
+        Self::from_seeds_with_profile(mlkem_seed, sig_seed, key_epoch, CryptoProfile::PurePqc)
+    }
+
+    /// Generate deterministically from pure-PQC seeds under the specified [`CryptoProfile`].
+    pub fn from_seeds_with_profile(
+        mlkem_seed: &[u8],
+        sig_seed: &[u8],
+        key_epoch: &str,
+        profile: CryptoProfile,
+    ) -> Result<Self, GossipError> {
+        profile.ensure_compiled()?;
         let kem_keypair = MlKem768Keypair::from_secret_key_bytes(mlkem_seed)
             .map_err(|e| GossipError::IdentityError(format!("KEM restore failed: {e}")))?;
         let sig_keypair = MlDsa65Keypair::from_secret_key_bytes(sig_seed)
@@ -77,22 +104,48 @@ impl NodeIdentity {
 
         let kem_pk_bytes = kem_keypair.public_key().bytes;
         let sig_pk_bytes = sig_keypair.public_key().bytes;
-        let node_id = Self::derive_node_id(&kem_pk_bytes, &sig_pk_bytes);
+        let node_id = Self::derive_node_id_for(profile, &kem_pk_bytes, &sig_pk_bytes)?;
 
         Ok(Self {
             node_id,
+            profile,
             kem_keypair,
             sig_keypair,
             key_epoch: key_epoch.to_string(),
         })
     }
 
-    /// Derive `node_id = hex(SHA-256(mlkem768_pk_bytes || mldsa65_pk_bytes))`.
+    /// Quantum-native FIPS 202 node ID: `hex(SHA3-512(mlkem768_pk_bytes || mldsa65_pk_bytes))` (`128` hex chars).
+    pub fn derive_node_id_pqc(kem_pk_bytes: &[u8], sig_pk_bytes: &[u8]) -> String {
+        hex::encode(sha3_512_concat(&[kem_pk_bytes, sig_pk_bytes]))
+    }
+
+    /// Transitional SHA-2 bridge node ID: `hex(SHA-256(mlkem768_pk_bytes || mldsa65_pk_bytes))` (`64` hex chars).
+    #[cfg(feature = "hybrid")]
+    pub fn derive_node_id_hybrid(kem_pk_bytes: &[u8], sig_pk_bytes: &[u8]) -> String {
+        hex::encode(crate::profile::sha256_concat(&[kem_pk_bytes, sig_pk_bytes]))
+    }
+
+    /// Profile-dispatched node ID derivation.
+    pub fn derive_node_id_for(
+        profile: CryptoProfile,
+        kem_pk_bytes: &[u8],
+        sig_pk_bytes: &[u8],
+    ) -> Result<String, GossipError> {
+        match profile {
+            CryptoProfile::PurePqc => Ok(Self::derive_node_id_pqc(kem_pk_bytes, sig_pk_bytes)),
+            #[cfg(feature = "hybrid")]
+            CryptoProfile::Hybrid => Ok(Self::derive_node_id_hybrid(kem_pk_bytes, sig_pk_bytes)),
+            #[cfg(not(feature = "hybrid"))]
+            CryptoProfile::Hybrid => Err(GossipError::ConfigError(
+                "crypto_profile 'hybrid' requires the `hybrid` Cargo feature".to_string(),
+            )),
+        }
+    }
+
+    /// Default node ID derivation (`PurePqc` `SHA3-512`, `128` hex chars).
     pub fn derive_node_id(kem_pk_bytes: &[u8], sig_pk_bytes: &[u8]) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(kem_pk_bytes);
-        hasher.update(sig_pk_bytes);
-        hex::encode(hasher.finalize())
+        Self::derive_node_id_pqc(kem_pk_bytes, sig_pk_bytes)
     }
 
     /// Get the public identity (safe to share).
