@@ -18,6 +18,7 @@ use pqc_kem::fips203::MlKem768Keypair;
 use pqc_kem::types::{KemAlgorithm, KemCiphertext, KemPublicKey};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::error::GossipError;
 use crate::identity::NodeIdentity;
@@ -181,7 +182,7 @@ pub enum ClientHandshakeState {
         client_nonce: [u8; 32],
         server_nonce: [u8; 32],
         kem_ciphertext_bytes: Vec<u8>,
-        shared_secret_32b: [u8; 32],
+        shared_secret_32b: Zeroizing<[u8; 32]>,
         probe_bytes: Vec<u8>,
         ack_bytes: Vec<u8>,
         finish_bytes: Vec<u8>,
@@ -513,7 +514,7 @@ impl HandshakeManager {
                 client_nonce,
                 server_nonce: ack.server_nonce,
                 kem_ciphertext_bytes,
-                shared_secret_32b,
+                shared_secret_32b: Zeroizing::new(*shared_secret_32b),
                 probe_bytes,
                 ack_bytes: ack_bytes.to_vec(),
                 finish_bytes: finish_bytes.clone(),
@@ -604,12 +605,12 @@ impl HandshakeManager {
 
         let transcript_hash =
             compute_transcript_hash_for(profile, &probe_bytes, &ack_bytes, finish_bytes)?;
-        let server_mac = compute_server_mac_for(profile, &shared_secret_32b, &transcript_hash)?;
+        let server_mac = compute_server_mac_for(profile, shared_secret_32b, &transcript_hash)?;
         let transcript_signature =
             identity.sign(transcript_hash.as_bytes(), handshake_sig_ctx(profile))?;
         let session_id = derive_session_id_for(
             profile,
-            &shared_secret_32b,
+            shared_secret_32b,
             &client_nonce,
             &server_nonce,
             &kem_ciphertext_bytes,

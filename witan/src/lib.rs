@@ -58,6 +58,7 @@ pub mod component;
 pub mod wasi_exports;
 
 pub mod api;
+pub mod committee;
 pub mod config;
 pub mod dedup;
 pub mod envelope;

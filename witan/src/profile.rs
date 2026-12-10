@@ -229,6 +229,64 @@ impl CryptoDigest {
         full[32..].copy_from_slice(&hi);
         Self::Sha3_512(full)
     }
+
+    /// Encodes as canonical 1-byte algorithm-tagged wire bytes (`0x01 || 64B` for `Sha3_512`,
+    /// `0x81 || 32B` for legacy `Sha256`), unified with [`pqc_certs::profile::CryptoDigest`].
+    pub fn to_tagged_wire_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Sha3_512(b) => pqc_certs::profile::CryptoDigest::Sha3_512(*b).to_wire_bytes(),
+            Self::Sha256(b) => {
+                let mut out = Vec::with_capacity(33);
+                out.push(pqc_certs::profile::DIGEST_TAG_LEGACY_SHA256);
+                out.extend_from_slice(b);
+                out
+            }
+        }
+    }
+
+    /// Decodes from canonical 1-byte algorithm-tagged wire bytes (`0x01`/`0x02` or `0x81` in `Hybrid`),
+    /// unified with [`pqc_certs::profile::CryptoDigest`].
+    pub fn from_tagged_wire_bytes(
+        bytes: &[u8],
+        expected_profile: CryptoProfile,
+        accept_hybrid_bridge: bool,
+    ) -> Result<Self, GossipError> {
+        let (&tag, rest) = bytes.split_first().ok_or_else(|| {
+            GossipError::InvalidInput("empty tagged CryptoDigest wire bytes".to_string())
+        })?;
+        let parsed = match tag {
+            pqc_certs::profile::DIGEST_TAG_SHA3_512
+            | pqc_certs::profile::DIGEST_TAG_KMAC256_512 => {
+                let arr: [u8; 64] = rest.try_into().map_err(|_| {
+                    GossipError::InvalidInput(format!(
+                        "512-bit digest requires 64 bytes after tag, got {}",
+                        rest.len()
+                    ))
+                })?;
+                Self::Sha3_512(arr)
+            }
+            pqc_certs::profile::DIGEST_TAG_LEGACY_SHA256 => {
+                let arr: [u8; 32] = rest.try_into().map_err(|_| {
+                    GossipError::InvalidInput(format!(
+                        "legacy SHA-256 digest requires 32 bytes after tag, got {}",
+                        rest.len()
+                    ))
+                })?;
+                Self::Sha256(arr)
+            }
+            other => {
+                return Err(GossipError::InvalidInput(format!(
+                    "unknown CryptoDigest wire tag 0x{other:02x}"
+                )));
+            }
+        };
+        if !expected_profile.accepts(parsed.profile(), accept_hybrid_bridge) {
+            return Err(GossipError::InvalidInput(
+                "legacy SHA-256 digest tag 0x81 rejected under PurePqc profile".to_string(),
+            ));
+        }
+        Ok(parsed)
+    }
 }
 
 impl From<[u8; 64]> for CryptoDigest {
@@ -364,7 +422,13 @@ pub fn shake256_kdf<const N: usize>(domain: &[u8], parts: &[&[u8]]) -> [u8; N] {
     out
 }
 
-/// Domain-separated FIPS 202 `SHAKE-256` `64`-byte keyed MAC (`512`-bit tag, `256`-bit PQ capacity).
+/// Standardized NIST SP 800-185 §4.3.1 `KMAC256` `64`-byte (`512`-bit) MAC delegated to
+/// [`pqc_certs::profile::kmac256_64`].
+pub fn kmac256_mac_64(customization: &[u8], key: &[u8], message: &[u8]) -> [u8; 64] {
+    pqc_certs::profile::kmac256_64(key, message, customization)
+}
+
+/// Standardized `64`-byte post-quantum MAC (upgraded to NIST SP 800-185 [`kmac256_mac_64`]).
 pub fn shake256_mac_64(domain: &[u8], key: &[u8], message: &[u8]) -> [u8; 64] {
-    shake256_kdf::<64>(domain, &[key, message])
+    kmac256_mac_64(domain, key, message)
 }

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use crate::error::GossipError;
 use crate::profile::{
-    digest_concat, sha3_512_concat, shake256_kdf, shake256_mac_64, CryptoDigest, CryptoProfile,
+    digest_concat, kmac256_mac_64, sha3_512_concat, CryptoDigest, CryptoProfile,
 };
 #[cfg(feature = "hybrid")]
 use crate::types::HKDF_INFO_SESSION;
@@ -100,7 +100,8 @@ impl Default for SessionStore {
     }
 }
 
-/// Quantum-native FIPS 202 `SHAKE-256` session ID derivation (`64` bytes / `128` hex chars).
+/// Quantum-native NIST SP 800-185 `KMAC256` session ID derivation over canonical
+/// [`pqc_certs::profile::Transcript`] (`64` bytes / `128` hex chars).
 pub fn derive_session_id_pqc(
     shared_secret_32b: &[u8; 32],
     client_nonce: &[u8; 32],
@@ -108,15 +109,15 @@ pub fn derive_session_id_pqc(
     kem_ciphertext_bytes: &[u8],
     node_id: &str,
 ) -> String {
-    let okm = shake256_kdf::<64>(
+    let mut t = pqc_certs::profile::Transcript::new(b"0x307:witan:session-id:v3");
+    t.append_bytes(b"client_nonce", client_nonce);
+    t.append_bytes(b"server_nonce", server_nonce);
+    t.append_bytes(b"kem_ciphertext", kem_ciphertext_bytes);
+    t.append_bytes(b"node_id", node_id.as_bytes());
+    let okm = pqc_certs::profile::kmac256_64(
+        shared_secret_32b,
+        t.as_bytes(),
         SHAKE256_DOMAIN_SESSION,
-        &[
-            shared_secret_32b,
-            client_nonce,
-            server_nonce,
-            kem_ciphertext_bytes,
-            node_id.as_bytes(),
-        ],
     );
     hex::encode(okm)
 }
@@ -222,7 +223,7 @@ pub fn compute_server_mac_for(
     transcript_hash: &CryptoDigest,
 ) -> Result<CryptoDigest, GossipError> {
     match profile {
-        CryptoProfile::PurePqc => Ok(CryptoDigest::Sha3_512(shake256_mac_64(
+        CryptoProfile::PurePqc => Ok(CryptoDigest::Sha3_512(kmac256_mac_64(
             SHAKE256_DOMAIN_SERVER_MAC,
             shared_secret_32b,
             transcript_hash.as_bytes(),
@@ -251,7 +252,7 @@ pub fn compute_server_mac(
     shared_secret_32b: &[u8; 32],
     transcript_hash: &CryptoDigest,
 ) -> CryptoDigest {
-    CryptoDigest::Sha3_512(shake256_mac_64(
+    CryptoDigest::Sha3_512(kmac256_mac_64(
         SHAKE256_DOMAIN_SERVER_MAC,
         shared_secret_32b,
         transcript_hash.as_bytes(),
