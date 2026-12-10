@@ -19,7 +19,7 @@ clear ownership boundary. You can adopt this one without the other two.
 |---|---|---|
 | **Blockchain Runtime** | Owns consensus, block production, and state machine logic. Calls into the Gossip Runtime to publish messages and receive validated gossip. Has no direct network access. | Not yet published |
 | **Gossip Protocol Runtime** (this repo) | Owns all PQC cryptographic operations and gossip protocol logic. Validates incoming bytes and delivers verified messages to the host. | `witan` — this crate |
-| **Erend-NATS Runtime** | A from-scratch NATS client in a WASM component. Owns subject routing and NATS connectivity. | [`erand-nats`](https://github.com/0x307/erand-nats) |
+| **Erend-NATS Runtime** | A from-scratch NATS client in a WASM component. Owns subject routing and NATS connectivity. | [`erand-nats`](https://crates.io/crates/erand-nats) |
 
 The split is the point: transport concerns and cryptographic concerns evolve on different timelines,
 so a transport change never forces a re-review of the crypto core. See
@@ -54,8 +54,7 @@ interface, build instructions, and API reference.
 
 ## What runs today vs. what is designed
 
-**Implemented, with tests in this repository.** CI is set up for these checks, but has not run on the
-unmerged 0.3.0 branch:
+**Implemented, with tests in this repository.** CI is set up for these checks; no run is recorded for 0.3.0 yet:
 
 - The native Rust library, with 10 integration tests covering identity generation and
   derivation from seeds, ML-DSA-65 sign/verify, envelope round-trip, replay detection, the
