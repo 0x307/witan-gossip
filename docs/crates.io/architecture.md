@@ -42,12 +42,12 @@ I/O. Every side effect that touches the network happens in the host.
 - **Node identity** — ML-KEM-768 keypair, ML-DSA-65 keypair, deterministic (from
   supplied seeds) or ephemeral.
 - **Mutual PQC handshake** — a 4-message exchange (`HandshakeProbe` → `HandshakeAck` →
-  `HandshakeFinish` → `HandshakeFinishAck`) that establishes a session ID via HKDF-SHA256 and proves
-  both parties hold the shared KEM secret (HMAC-SHA256 server MAC + ML-DSA-65 transcript signature).
+  `HandshakeFinish` → `HandshakeFinishAck`) that establishes a session ID via SHAKE-256 and proves
+  both parties hold the shared KEM secret (SHAKE-256 server MAC + ML-DSA-65 transcript signature).
 - **Envelope construction and verification** — every `GossipEnvelope` carries the sender's public
   key and an ML-DSA-65 signature over `message_id || payload_type || payload`. Verification is a
   pure function of the bytes; it needs no session state and no network access.
-- **Deduplication** — a SHA-256-keyed cache with TTL eviction, so a message flooded through N paths
+- **Deduplication** — a SHA3-512-keyed cache with TTL eviction, so a message flooded through N paths
   is only processed once.
 - **Replay protection** — envelopes whose `timestamp_unix_ms` falls outside a configurable window
   are rejected.
@@ -99,7 +99,7 @@ it's also what makes the core small enough to audit properly.
 
 2. **A small core is an auditable core.** There is no TLS stack, no async runtime, no libp2p, no
    socket code inside the component that handles your private keys. Every dependency in the crypto
-   path is a handful of well-scoped crates (`ml-kem`, `pqc-sig`, `sha2`, `hkdf`, `hmac`, `bincode`).
+   path is a handful of well-scoped crates (`pqc-kem`, `pqc-sig`, `sha3`, `bincode`, plus `sha2`, `hkdf` and `hmac` for the `hybrid` profile).
    That is a tractable surface for a third-party security review, and a much smaller one than a
    full networking + crypto + consensus stack.
 

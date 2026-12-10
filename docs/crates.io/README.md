@@ -36,8 +36,8 @@ next hop is a new TLS session trusting whatever the previous hop handed it.
 
 ```
 GossipEnvelope {
-    message_id,          // SHA-256(payload_type || payload)
-    sender_node_id,       // SHA-256(kem_pk || sig_pk)
+    message_id,          // SHA3-512(payload_type || payload)
+    sender_node_id,       // SHA3-512(kem_pk || sig_pk)
     sender_public_key,    // ML-DSA-65 public key, carried with the message
     payload_type, payload,
     signature,             // ML-DSA-65 signature over message_id || payload_type || payload

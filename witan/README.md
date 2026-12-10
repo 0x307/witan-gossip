@@ -118,7 +118,7 @@ honest list of the risks this abstraction introduces.
 │  ┌─────────────────────────────────────────────────────────────┐    │
 │  │              PQC Cryptography Libraries                     │    │
 │  │                                                             │    │
-│  │   ml-kem   (ML-KEM-768, FIPS 203)                           │    │
+│  │   pqc-kem  (ML-KEM-768, FIPS 203)                           │    │
 │  │   pqc-sig  (ML-DSA-65, FIPS 204)                            │    │
 │  └─────────────────────────────────────────────────────────────┘    │
 └─────────────────────────────────────────────────────────────────────┘
@@ -146,28 +146,28 @@ Client                                              Server
   │──[1] HandshakeProbe ──────────────────────────────►│
   │   magic: WITAN_GOSSIP_HANDSHAKE_V1                 │
   │   client_nonce: [u8; 32]                           │
-  │   client_node_id: hex(SHA-256(kem_pk || sig_pk))   │
+  │   client_node_id: hex(SHA3-512(kem_pk || sig_pk))  │
   │   timestamp_unix_ms: u64                           │
   │                                                    │
   │◄──[2] HandshakeAck ────────────────────────────────│
   │   magic: WITAN_GOSSIP_HANDSHAKE_ACK_V1             │
   │   client_nonce: echo                               │
   │   server_nonce: [u8; 32]                           │
-  │   kem_public_key_json: MlKem768PublicKey           │
+  │   kem_public_key_json: KemPublicKey                │
   │   ml_dsa_65_public_key: [u8; 1952]                 │
-  │   server_node_id: hex(SHA-256(kem_pk || sig_pk))   │
+  │   server_node_id: hex(SHA3-512(kem_pk || sig_pk))  │
   │                                                    │
   │──[3] HandshakeFinish ─────────────────────────────►│
   │   magic: WITAN_GOSSIP_HANDSHAKE_FINISH_V1          │
-  │   kem_ciphertext_json: MlKem768Ciphertext          │
+  │   kem_ciphertext_json: KemCiphertext               │
   │   client_ml_dsa_65_public_key: [u8; 1952]          │
-  │   client_node_id: hex(SHA-256(kem_pk || sig_pk))   │
+  │   client_node_id: hex(SHA3-512(kem_pk || sig_pk))  │
   │                                                    │
   │◄──[4] HandshakeFinishAck ──────────────────────────│
   │   magic: WITAN_GOSSIP_HANDSHAKE_FINISH_ACK_V1      │
-  │   session_id: hex(HKDF-SHA256(...))                │
-  │   transcript_hash: SHA-256(probe||ack||finish)     │
-  │   server_mac: HMAC-SHA256(shared_secret, hash)     │
+  │   session_id: hex(SHAKE-256(...))                  │
+  │   transcript_hash: SHA3-512(probe||ack||finish)    │
+  │   server_mac: SHAKE-256(shared_secret, hash)       │
   │   transcript_signature: ML-DSA-65(transcript_hash) │
   │                                                    │
   │═══════════════ SESSION ESTABLISHED ════════════════│
@@ -183,11 +183,13 @@ Client                                              Server
 |------|-----------|----------|-----------------|
 | Key Encapsulation | ML-KEM-768 | NIST FIPS 203 | PK: 1184 B; CT: 1088 B |
 | Digital Signature | ML-DSA-65 (Dilithium3) | NIST FIPS 204 | PK: 1952 B; SK: 4000 B; Sig: 3309 B |
-| Session ID Derivation | HKDF-SHA256 | RFC 5869 | 32-byte output |
-| Server MAC | HMAC-SHA256 | RFC 2104 | 32-byte output |
-| Message ID | SHA-256 | FIPS 180-4 | 32-byte output |
-| Transcript Hash | SHA-256 | FIPS 180-4 | 32-byte output |
-| Node ID | SHA-256(kem_pk \|\| sig_pk) | FIPS 180-4 | 32-byte → 64-char hex |
+| Session ID Derivation | SHAKE-256 | NIST FIPS 202 | 64-byte output |
+| Server MAC | SHAKE-256 | NIST FIPS 202 | 64-byte output |
+| Message ID | SHA3-512 | NIST FIPS 202 | 64-byte output |
+| Transcript Hash | SHA3-512 | NIST FIPS 202 | 64-byte output |
+| Node ID | SHA3-512(kem_pk \|\| sig_pk) | NIST FIPS 202 | 64-byte → 128-char hex |
+
+**Digest profiles.** The default, `pure-pqc`, uses SHA3-512 and SHAKE-256 (wire version 2). A `hybrid` profile keeps the earlier SHA-256, HKDF and HMAC construction (wire version 1) for migration. "Hybrid" here refers to the hash functions only: key exchange is ML-KEM-768 alone in both. The `hybrid` Cargo feature is compiled in by default, but a node only uses or accepts it when configured to (`crypto_profile`, `accept_hybrid_bridge`).
 
 ### What each algorithm provides
 
@@ -195,7 +197,7 @@ Client                                              Server
 - Establishes a shared secret between two nodes during the handshake
 - No classical key exchange is combined with it, so session establishment relies on ML-KEM-768 alone
 - Designed to resist harvest-now-decrypt-later
-- The shared secret is used as HKDF input material for session ID derivation
+- The shared secret is input to session ID derivation
 
 **ML-DSA-65 (FIPS 204)**
 - Signs every `GossipEnvelope` to authenticate the sender
@@ -203,14 +205,13 @@ Client                                              Server
 - Context strings (`SIG_CTX_MESSAGE`, `SIG_CTX_HANDSHAKE`, `SIG_CTX_NODE_ID`) provide domain separation
 - Signing input format: `0x00 || context_len_byte || context || message`
 
-**HKDF-SHA256 Session ID**
-- IKM = `shared_secret_32b || client_nonce_32b || server_nonce_32b || kem_ciphertext_bytes || node_id_bytes`
-- Info = `b"witan-ml-kem-768-v2"`
-- Output = 32 bytes → 64-char hex session ID
+**SHAKE-256 Session ID**
+- Input: domain `WITAN_ML_KEM_768_SESSION_KDF_PQC_V2`, then the shared secret, client nonce, server nonce, KEM ciphertext bytes and node ID, each length-prefixed
+- Output = 64 bytes → 128-char hex session ID
 - Binds the session to both parties' nonces and the KEM ciphertext, preventing session fixation
 
-**HMAC-SHA256 Server MAC**
-- `HMAC-SHA256(shared_secret_32b, transcript_hash)`
+**SHAKE-256 Server MAC**
+- Keyed with the shared secret over the transcript hash, domain `WITAN_HANDSHAKE_SERVER_MAC_PQC_V2`
 - Proves the server successfully decapsulated the KEM ciphertext (holds the shared secret)
 - Verified by the client using constant-time comparison
 
@@ -239,7 +240,7 @@ The mesh is maintained by the `GossipEngine::heartbeat()` method, which:
 
 ### Deduplication
 
-Every received message is checked against a **SHA-256 keyed dedup cache** (`DedupCache`). The cache stores `message_id → insertion_timestamp_ms` with a configurable TTL (default: 60 seconds). Expired entries are lazily evicted on each `is_duplicate()` or `insert()` call.
+Every received message is checked against a **dedup cache keyed by message digest** (`DedupCache`). The cache stores `message_id → insertion_timestamp_ms` with a configurable TTL (default: 60 seconds). Expired entries are lazily evicted on each `is_duplicate()` or `insert()` call.
 
 ### BFT Quorum
 
@@ -281,12 +282,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Node identity: {}", identity_json);
 
     // 3. Publish a transaction to the gossip mesh
-    //    Returns the 32-byte message ID
+    //    Returns the message ID (64 bytes by default)
     let message_id = gossip_publish(
         PayloadType::Transaction as u8,
         b"my_transaction_bytes",
     )?;
-    println!("Published message_id: {}", hex::encode(message_id));
+    println!("Published message_id: {}", message_id.to_hex());
 
     // 4. Encode a signed envelope for wire transmission
     let envelope_bytes = gossip_encode_envelope(
@@ -368,16 +369,16 @@ gossip_init(r#"{"mesh_n": 6, "default_ttl": 5}"#)?;
 ### `gossip_publish`
 
 ```rust
-pub fn gossip_publish(payload_type: u8, payload: &[u8]) -> Result<[u8; 32], GossipError>
+pub fn gossip_publish(payload_type: u8, payload: &[u8]) -> Result<CryptoDigest, GossipError>
 ```
 
-Publish a message to the gossip mesh. Builds a signed `GossipEnvelope`, checks the dedup cache, and returns the 32-byte message ID. The host is responsible for transmitting the encoded envelope to mesh peers via `gossip_encode_envelope`.
+Publish a message to the gossip mesh. Builds a signed `GossipEnvelope`, checks the dedup cache, and returns the message ID. The host is responsible for transmitting the encoded envelope to mesh peers via `gossip_encode_envelope`.
 
 **Parameters:**
 - `payload_type` — `u8` discriminant: `0`=Transaction, `1`=BlockProposal, `2`=FinalityVote, `3`=StateSync, `4`=PeerDiscovery
 - `payload` — raw message bytes (max `max_message_bytes`, default 1 MB)
 
-**Returns:** 32-byte `message_id = SHA-256(payload_type_byte || payload)`.
+**Returns:** `message_id = SHA3-512(payload_type_byte || payload)`, 64 bytes (32-byte SHA-256 under the `hybrid` profile).
 
 **Errors:**
 - `GossipError::NotInitialized` — `gossip_init` not called
@@ -496,12 +497,12 @@ Verify a received `GossipEnvelope` (bincode-encoded bytes). Performs all 6 check
 **Returns:** `true` if all checks pass.
 
 **Verification checks (in order):**
-1. `version == 1`
-2. `message_id == SHA-256(payload_type_byte || payload)`
+1. `version` matches a profile this node accepts (2 by default)
+2. `message_id == SHA3-512(payload_type_byte || payload)`
 3. `|now_ms - timestamp_unix_ms| <= replay_window_ms`
 4. `ttl > 0`
 5. `payload.len() <= max_message_bytes`
-6. ML-DSA-65 signature valid over `message_id || payload_type_byte || payload` with context `b"WITAN_GOSSIP_MESSAGE_V1"`
+6. ML-DSA-65 signature valid over `message_id || payload_type_byte || payload` with context `b"WITAN_GOSSIP_MESSAGE_PQC_V2"`
 
 **Errors:**
 - `GossipError::NotInitialized`
@@ -669,7 +670,7 @@ pub fn gossip_rotate_keys() -> Result<String, GossipError>
 
 Rotate node identity keys. Generates a fresh ephemeral `NodeIdentity`. Existing sessions remain valid (they use the old keys for verification). New envelopes use the new keys.
 
-**Returns:** New `node_id` as a 64-char hex string.
+**Returns:** New `node_id` as a 128-char hex string.
 
 **Errors:** `GossipError::NotInitialized`, `GossipError::IdentityError(String)`
 
@@ -678,7 +679,7 @@ Rotate node identity keys. Generates a fresh ephemeral `NodeIdentity`. Existing 
 ### Key rotation under a stable id (`key-lineage`, since 0.2.2)
 
 `gossip_rotate_keys` gives the node a new id, because a node id is
-`SHA-256(kem_pk || sig_pk)`. A validator that has to rotate keys and stay in a
+`SHA3-512(kem_pk || sig_pk)`. A validator that has to rotate keys and stay in a
 validator set keyed by its id needs the id to stay the same. These calls make
 that possible:
 
@@ -805,7 +806,7 @@ Pass a JSON object to `gossip_init`. All fields are optional; omitted fields use
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `node_id` | `string \| null` | `null` | Optional node ID override. If `null`, derived as `hex(SHA-256(kem_pk \|\| sig_pk))`. |
+| `node_id` | `string \| null` | `null` | Optional node ID override. If `null`, derived as `hex(SHA3-512(kem_pk \|\| sig_pk))`. |
 | `kem_seed_hex` | `string \| null` | `null` | KEM seed as hex. Must be **128 hex chars** (64 bytes). If `null`, generates a fresh ephemeral keypair. |
 | `sig_seed_hex` | `string \| null` | `null` | ML-DSA-65 seed as hex. Must be **64 hex chars** (32 bytes). If `null`, generates a fresh ephemeral keypair. |
 | `key_epoch` | `string \| null` | `"ephemeral-runtime"` | Label for the key epoch. Informational only; included in identity JSON. |
@@ -818,6 +819,8 @@ Pass a JSON object to `gossip_init`. All fields are optional; omitted fields use
 | `quorum_fraction` | `f64 \| null` | `0.67` | BFT quorum fraction (0.0–1.0). Quorum requires `ceil(total_peers × fraction)` acks. |
 | `replay_window_ms` | `u64 \| null` | `30000` | Replay protection window in milliseconds (±30 seconds). |
 | `default_ttl` | `u8 \| null` | `8` | Default TTL hop count for new envelopes. |
+| `crypto_profile` | `string \| null` | `"pure-pqc"` | Digest profile: `"pure-pqc"` or `"hybrid"`. |
+| `accept_hybrid_bridge` | `bool \| null` | `false` | Whether a `pure-pqc` node also accepts `hybrid` envelopes and handshakes. |
 
 ### Validation Rules
 
@@ -867,9 +870,9 @@ The `GossipEnvelope` is the fundamental unit of gossip. It is serialized with **
 ```
 GossipEnvelope (bincode):
 ┌─────────────────────────────────────────────────────────────────┐
-│ version          : u8          (1 byte)   — always 1            │
-│ message_id       : [u8; 32]   (32 bytes)  — SHA-256 hash        │
-│ sender_node_id   : String     (variable)  — 64-char hex         │
+│ version          : u8          (1 byte)   — 2 (default profile) │
+│ message_id       : [u8; 64]   (64 bytes)  — SHA3-512 digest     │
+│ sender_node_id   : String     (variable)  — 128-char hex        │
 │ sender_public_key: Vec<u8>    (1952 bytes)— ML-DSA-65 pub key   │
 │ payload_type     : PayloadType (4 bytes)  — u32 variant index   │
 │ payload          : Vec<u8>    (variable)  — raw app bytes       │
@@ -879,16 +882,16 @@ GossipEnvelope (bincode):
 └─────────────────────────────────────────────────────────────────┘
 ```
 
-**Minimum envelope size** (empty payload): `1 + 32 + (8+64) + (8+1952) + 4 + (8+0) + (8+3309) + 8 + 1 = 5,403 bytes`
+**Minimum envelope size** (empty payload): `1 + 64 + (8+128) + (8+1952) + 4 + (8+0) + (8+3309) + 8 + 1 = 5,499 bytes`
 
-**Typical envelope size** (256-byte payload): `5,659 bytes`
+**Typical envelope size** (256-byte payload): `5,755 bytes`
 
-Both figures are measured, not only summed: `gossip_encode_envelope` from the published 0.2.2 crate returns 5,403 bytes for an empty payload and 5,659 for 256 bytes. The overhead is a flat 5,403 bytes per envelope, of which the ML-DSA-65 public key and signature are 5,261.
+These figures are summed from the field sizes for the default profile and have not been measured on 0.3.0. The ML-DSA-65 public key and signature account for 5,261 bytes. The published 0.2.2 crate measured 5,403 and 5,659 bytes.
 
 ### message_id Computation
 
 ```
-message_id = SHA-256(payload_type_byte || payload)
+message_id = SHA3-512(payload_type_byte || payload)
 ```
 
 Where `payload_type_byte` is the single-byte `u8` discriminant of `PayloadType`.
@@ -896,10 +899,10 @@ Where `payload_type_byte` is the single-byte `u8` discriminant of `PayloadType`.
 ### Signing Input
 
 ```
-signing_input = message_id (32 bytes) || payload_type_byte (1 byte) || payload (N bytes)
+signing_input = message_id (64 bytes) || payload_type_byte (1 byte) || payload (N bytes)
 ```
 
-The ML-DSA-65 signature is computed over `signing_input` with context string `b"WITAN_GOSSIP_MESSAGE_V1"`.
+The ML-DSA-65 signature is computed over `signing_input` with context string `b"WITAN_GOSSIP_MESSAGE_PQC_V2"`.
 
 The full tagged message passed to ML-DSA-65 is:
 ```
@@ -922,8 +925,8 @@ The full tagged message passed to ML-DSA-65 is:
 The handshake establishes a mutually authenticated session using:
 - **ML-KEM-768** for shared secret establishment
 - **ML-DSA-65** for identity binding and transcript authentication
-- **HKDF-SHA256** for session ID derivation
-- **HMAC-SHA256** for server proof-of-possession
+- **SHAKE-256** for session ID derivation
+- **SHAKE-256** keyed MAC for server proof-of-possession
 
 ### Sequence Diagram
 
@@ -932,13 +935,13 @@ Client (Alice)                                    Server (Bob)
 ─────────────────────────────────────────────────────────────────
 [1] build_probe()
     client_nonce ← random [u8; 32]
-    probe = {magic, version=1, client_nonce,
+    probe = {magic, version=2, client_nonce,
              endpoint, client_node_id, timestamp}
     ──── HandshakeProbe (bincode) ──────────────────────────────►
 
                                           [2] process_probe_build_ack()
                                               server_nonce ← random [u8; 32]
-                                              ack = {magic, version=1,
+                                              ack = {magic, version=2,
                                                      client_nonce (echo),
                                                      server_nonce,
                                                      kem_public_key_json,
@@ -952,7 +955,7 @@ Client (Alice)                                    Server (Bob)
     Parse server KEM public key from JSON
     (ciphertext, shared_secret) ← KEM.encapsulate(server_kem_pk)
     shared_secret_32b ← shared_secret.as_32_bytes()
-    finish = {magic, version=1,
+    finish = {magic, version=2,
               kem_ciphertext_json,
               client_ml_dsa_65_public_key,
               client_node_id, timestamp}
@@ -961,18 +964,17 @@ Client (Alice)                                    Server (Bob)
                                           [4] process_finish_build_finish_ack()
                                               shared_secret ← KEM.decapsulate(ciphertext)
                                               shared_secret_32b ← shared_secret.as_32_bytes()
-                                              transcript_hash = SHA-256(probe||ack||finish)
-                                              server_mac = HMAC-SHA256(shared_secret_32b,
-                                                                        transcript_hash)
+                                              transcript_hash = SHA3-512(probe||ack||finish)
+                                              server_mac = SHAKE-256(shared_secret_32b,
+                                                                     transcript_hash)
                                               transcript_sig = ML-DSA-65.sign(
                                                   transcript_hash,
-                                                  ctx=b"WITAN_GOSSIP_HANDSHAKE_V1")
-                                              session_id = HKDF-SHA256(
-                                                  ikm=shared_secret_32b||client_nonce||
-                                                      server_nonce||kem_ct_bytes||node_id,
-                                                  info=b"witan-ml-kem-768-v2",
-                                                  len=32)
-                                              finish_ack = {magic, version=1,
+                                                  ctx=b"WITAN_GOSSIP_HANDSHAKE_PQC_V2")
+                                              session_id = SHAKE-256(
+                                                  shared_secret_32b, client_nonce,
+                                                  server_nonce, kem_ct_bytes, node_id,
+                                                  len=64)
+                                              finish_ack = {magic, version=2,
                                                             session_id, transcript_hash,
                                                             server_mac, transcript_sig,
                                                             timestamp}
@@ -980,7 +982,7 @@ Client (Alice)                                    Server (Bob)
     ◄─── HandshakeFinishAck (bincode) ──────────────────────────
 
 [5] process_finish_ack()
-    Recompute transcript_hash = SHA-256(probe||ack||finish)
+    Recompute transcript_hash = SHA3-512(probe||ack||finish)
     Verify: transcript_hash matches
     Recompute server_mac; verify (constant-time)
     Verify: ML-DSA-65 transcript_sig with server's sig pk
@@ -991,23 +993,21 @@ Client (Alice)                                    Server (Bob)
 ### Session ID Derivation Formula
 
 ```
-IKM  = shared_secret_32b (32 bytes)
-     || client_nonce (32 bytes)
-     || server_nonce (32 bytes)
-     || kem_ciphertext_bytes (bincode-encoded MlKem768Ciphertext)
-     || node_id_bytes (64 bytes, UTF-8 hex string)
-
-HKDF-SHA256(IKM, salt=None, info=b"witan-ml-kem-768-v2", len=32)
-→ session_id_bytes (32 bytes)
-→ session_id = hex::encode(session_id_bytes)  // 64-char hex string
+SHAKE-256( len || "WITAN_ML_KEM_768_SESSION_KDF_PQC_V2"
+        || len || shared_secret_32b
+        || len || client_nonce
+        || len || server_nonce
+        || len || kem_ciphertext_bytes   (bincode-encoded KemCiphertext)
+        || len || node_id_bytes )        (UTF-8 hex string)
+→ 64 bytes → session_id = 128-char hex string
 ```
 
-Both client and server derive the same `session_id` because they share the same `shared_secret_32b` (from KEM encapsulate/decapsulate), the same nonces (echoed in the ACK), and the same ciphertext bytes.
+Each `len` is a little-endian u64. Both client and server derive the same `session_id` because they share the same `shared_secret_32b` (from KEM encapsulate/decapsulate), the same nonces (echoed in the ACK), and the same ciphertext bytes.
 
 ### Transcript Hash
 
 ```
-transcript_hash = SHA-256(probe_bytes || ack_bytes || finish_bytes)
+transcript_hash = SHA3-512(probe_bytes || ack_bytes || finish_bytes)
 ```
 
 Where each `*_bytes` is the full bincode-encoded message as transmitted on the wire.
@@ -1015,7 +1015,7 @@ Where each `*_bytes` is the full bincode-encoded message as transmitted on the w
 ### Server MAC
 
 ```
-server_mac = HMAC-SHA256(key=shared_secret_32b, data=transcript_hash)
+server_mac = SHAKE-256(domain="WITAN_HANDSHAKE_SERVER_MAC_PQC_V2", shared_secret_32b, transcript_hash) → 64 bytes
 ```
 
 The client verifies this using **constant-time comparison** to prevent timing attacks.
@@ -1407,7 +1407,7 @@ The integration tests in [`witan/tests/integration_tests.rs`](tests/integration_
 
 | # | Test Name | What It Tests |
 |---|-----------|---------------|
-| 1 | `test_node_identity_generate` | Random identity generation; `node_id` is 64-char hex; ML-DSA-65 public key is 1952 bytes (3904 hex chars) |
+| 1 | `test_node_identity_generate` | Random identity generation; `node_id` is 128-char hex; ML-DSA-65 public key is 1952 bytes (3904 hex chars) |
 | 2 | `test_node_identity_from_seeds` | Deterministic identity from seeds; same seeds → same `node_id` |
 | 3 | `test_sign_and_verify` | ML-DSA-65 sign/verify roundtrip; wrong message → `false`; wrong context → `false` |
 | 4 | `test_envelope_roundtrip` | `gossip_encode_envelope` → `gossip_decode_envelope` → `gossip_verify_envelope`; checks all JSON fields |
@@ -1435,9 +1435,9 @@ The integration tests in [`witan/tests/integration_tests.rs`](tests/integration_
 | **Quantum adversary (HNDL)** | ML-KEM-768; ML-DSA-65 signatures |
 | **Message forgery** | Every envelope is ML-DSA-65 signed; `sender_public_key` is embedded in the envelope |
 | **Replay attacks** | `timestamp_unix_ms` checked against ±30s window; `message_id` in dedup cache |
-| **Session fixation** | Session ID derived from both nonces + KEM ciphertext + node ID via HKDF |
+| **Session fixation** | Session ID derived from both nonces + KEM ciphertext + node ID via SHAKE-256 |
 | **Man-in-the-middle** | Server MAC proves KEM decapsulation; ML-DSA-65 transcript signature binds identity |
-| **Sybil attacks** | Node ID = `SHA-256(kem_pk || sig_pk)`; changing identity requires new keypairs |
+| **Sybil attacks** | Node ID = `SHA3-512(kem_pk || sig_pk)`; changing identity requires new keypairs |
 | **Eclipse attacks** | Mesh degree limits (D_low=4, D_high=12) prevent single-peer dominance |
 | **Amplification / flooding** | TTL hop limit (default 8); dedup cache prevents re-broadcast of seen messages |
 | **Oversized payloads** | `max_message_bytes` limit (default 1 MB) enforced at publish and verify |
@@ -1472,19 +1472,19 @@ BFT quorum (`≥ 2/3` by default) ensures that a message is considered confirmed
 | ML-DSA-65 public key | 1,952 bytes |
 | ML-DSA-65 secret key | 4,000 bytes |
 | ML-DSA-65 signature | 3,309 bytes |
-| SHA-256 output (node_id, message_id, session_id) | 32 bytes |
-| HMAC-SHA256 output (server_mac) | 32 bytes |
+| SHA3-512 output (node_id, message_id, transcript_hash) | 64 bytes |
+| SHAKE-256 output (session_id, server_mac) | 64 bytes |
 
 ### Envelope Overhead
 
 | Component | Size |
 |-----------|------|
-| Fixed fields (version, message_id, payload_type, timestamp, ttl) | ~42 bytes |
-| `sender_node_id` (64-char hex string) | ~72 bytes (with bincode length prefix) |
+| Fixed fields (version, message_id, payload_type, timestamp, ttl) | ~78 bytes |
+| `sender_node_id` (128-char hex string) | ~136 bytes (with bincode length prefix) |
 | `sender_public_key` (ML-DSA-65 pk) | ~1,960 bytes (with bincode length prefix) |
 | `signature` (ML-DSA-65 sig) | ~3,317 bytes (with bincode length prefix) |
-| **Total overhead (empty payload)** | **~5,391 bytes** |
-| **Total overhead (1 KB payload)** | **~6,415 bytes** |
+| **Total overhead (empty payload)** | **~5,490 bytes** |
+| **Total overhead (1 KB payload)** | **~6,514 bytes** |
 
 ### Expected Latency
 
