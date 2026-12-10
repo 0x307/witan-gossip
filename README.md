@@ -44,7 +44,7 @@ an honest account of the risks the split introduces.
 
 - PQC handshake (ML-KEM-768 + ML-DSA-65)
 - Envelope signing and verification
-- Deduplication (SHA-256 message IDs, 60s TTL cache)
+- Deduplication (SHA3-512 message IDs, 60s TTL cache)
 - Quorum tracking (≥2/3 BFT threshold)
 - Replay protection (±30s window)
 - TTL hop count management
@@ -54,7 +54,8 @@ interface, build instructions, and API reference.
 
 ## What runs today vs. what is designed
 
-**Runs today, and is exercised in CI on every push:**
+**Implemented, with tests in this repository.** CI is set up for these checks, but has not run on the
+unmerged 0.3.0 branch:
 
 - The native Rust library, with 10 integration tests covering identity generation and
   derivation from seeds, ML-DSA-65 sign/verify, envelope round-trip, replay detection, the
@@ -68,10 +69,12 @@ interface, build instructions, and API reference.
 - The published crate itself: CI packages it and rebuilds those exact bytes for
   `wasm32-wasip2`, because a native-only `--dry-run` cannot see code behind a `cfg`.
 
-**Not passing yet:**
+**Not yet verified:**
 
-- The 3-node in-process `wasmtime` harness has not been updated for the 0.3.0 seed size, so the
-  component-level handshake, messaging and key-rotation checks it performs are not currently verified.
+- The 3-node in-process `wasmtime` harness has been updated for the 0.3.0 seed size, but no passing
+  run is recorded for the component-level handshake, messaging and key-rotation checks.
+
+**Digest profiles.** The default, `pure-pqc`, uses SHA3-512 and SHAKE-256 (wire version 2). A `hybrid` profile keeps the earlier SHA-256, HKDF and HMAC construction (wire version 1) for migration. "Hybrid" here refers to the hash functions only: key exchange is ML-KEM-768 alone in both. The `hybrid` Cargo feature is compiled in by default, but a node only uses or accepts it when configured to (`crypto_profile`, `accept_hybrid_bridge`).
 
 **Designed, or deliberately left to the host:**
 
