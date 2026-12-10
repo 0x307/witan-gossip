@@ -17,8 +17,8 @@
 ## The one-sentence pitch
 
 `witan` is a small, auditable, **WASM Component Model** engine that gives every message in your
-gossip mesh its own **quantum-resistant cryptographic identity** — ML-KEM-768 + X25519 hybrid key
-exchange (FIPS 203) and ML-DSA-65 signatures (FIPS 204) — so that authenticity and freshness survive
+gossip mesh its own **quantum-resistant cryptographic identity** — ML-KEM-768 key
+encapsulation (FIPS 203) and ML-DSA-65 signatures (FIPS 204) — so that authenticity and freshness survive
 *no matter how many hops, relays, or brokers the message passes through*, while leaving transport
 (QUIC, TCP, WebTransport, NATS, or anything else) entirely to the host.
 
@@ -53,7 +53,7 @@ nothing else in the ecosystem gives you for free.
 
 Combine that with:
 
-- **Post-quantum by default, not bolted on.** ML-KEM-768 + X25519 hybrid KEM and ML-DSA-65 are the
+- **Post-quantum by default, not bolted on.** ML-KEM-768 and ML-DSA-65 are the
   baseline, not an opt-in mode. There is no classical-only code path to accidentally ship.
 - **WASM Component Model portability.** Compile once to `wasm32-wasip2`, embed the same
   binary in a Rust, Go, Python, or Node.js host via `wasmtime`. One auditable crypto core, any
