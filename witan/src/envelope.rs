@@ -146,8 +146,9 @@ pub fn encode_envelope(env: &GossipEnvelope) -> Result<Vec<u8>, GossipError> {
                 timestamp_unix_ms: env.timestamp_unix_ms,
                 ttl: env.ttl,
             };
-            bincode::serialize(&wire)
-                .map_err(|e| GossipError::SerializationError(format!("bincode encode v2 failed: {e}")))
+            bincode::serialize(&wire).map_err(|e| {
+                GossipError::SerializationError(format!("bincode encode v2 failed: {e}"))
+            })
         }
         1 => {
             let Some(id32) = env.message_id.as_32() else {
@@ -166,8 +167,9 @@ pub fn encode_envelope(env: &GossipEnvelope) -> Result<Vec<u8>, GossipError> {
                 timestamp_unix_ms: env.timestamp_unix_ms,
                 ttl: env.ttl,
             };
-            bincode::serialize(&wire)
-                .map_err(|e| GossipError::SerializationError(format!("bincode encode v1 failed: {e}")))
+            bincode::serialize(&wire).map_err(|e| {
+                GossipError::SerializationError(format!("bincode encode v1 failed: {e}"))
+            })
         }
         v => Err(GossipError::EnvelopeError(format!(
             "unsupported version: {v}"
@@ -264,16 +266,32 @@ pub fn verify_envelope(
 
     let input = signing_input(env);
     let ctx = sig_ctx_for_version(env.version)?;
-    let verified = NodeIdentity::verify_external(
-        &env.sender_public_key,
-        &input,
-        &env.signature,
-        ctx,
-    )?;
+    let verified =
+        NodeIdentity::verify_external(&env.sender_public_key, &input, &env.signature, ctx)?;
 
     if !verified {
         return Err(GossipError::SignatureInvalid);
     }
 
     Ok(true)
+}
+
+/// Decrement an envelope's hop `ttl` prior to rebroadcasting.
+///
+/// - Returns `Err(GossipError::TtlExpired)` if `env.ttl == 0`.
+/// - Returns `Ok(None)` if `env.ttl == 1` (final hop — deliver locally, do NOT rebroadcast).
+/// - Returns `Ok(Some(forwarded))` with `forwarded.ttl = env.ttl - 1` (the `ML-DSA-65`
+///   signature remains valid because `ttl` is hop-mutable and excluded from `signing_input`).
+pub fn prepare_forward_envelope(
+    env: &GossipEnvelope,
+) -> Result<Option<GossipEnvelope>, GossipError> {
+    match env.ttl {
+        0 => Err(GossipError::TtlExpired),
+        1 => Ok(None),
+        n => {
+            let mut next = env.clone();
+            next.ttl = n - 1;
+            Ok(Some(next))
+        }
+    }
 }
