@@ -34,7 +34,10 @@
 //! - [`types`] — All domain types (GossipEnvelope, PayloadType, etc.)
 
 #![cfg_attr(
-    not(all(target_arch = "wasm32", any(feature = "component", feature = "wasi-abi"))),
+    not(all(
+        target_arch = "wasm32",
+        any(feature = "component", feature = "wasi-abi")
+    )),
     forbid(unsafe_code)
 )]
 
@@ -66,6 +69,7 @@ pub mod error;
 pub mod gossip;
 pub mod handshake;
 pub mod identity;
+pub mod pex;
 pub mod profile;
 pub mod quorum;
 pub mod rotation;
@@ -76,32 +80,13 @@ pub mod types;
 // ── Public Re-exports ─────────────────────────────────────────────────────────
 
 pub use api::{
-    current_time_unix_ms,
-    gossip_build_finish_ack,
-    gossip_build_handshake_ack,
-    gossip_connect_peer,
-    gossip_decode_envelope,
-    gossip_disconnect_peer,
-    gossip_encode_envelope,
-    gossip_get_key_lineage,
-    gossip_get_node_identity,
-    gossip_get_peers,
-    gossip_get_session,
-    gossip_get_stats,
-    gossip_get_version,
-    gossip_init,
-    gossip_init_with_lineage,
-    gossip_key_commitment,
-    gossip_now_ms,
-    gossip_process_handshake_bytes,
-    gossip_publish,
-    gossip_recover_lineage,
-    gossip_rotate_keys,
-    gossip_rotate_keys_under_id,
-    gossip_verify_envelope,
-    gossip_verify_envelope_from_lineage,
-    gossip_verify_key_lineage,
-    gossip_verify_signature,
+    current_time_unix_ms, gossip_build_finish_ack, gossip_build_handshake_ack, gossip_connect_peer,
+    gossip_decode_envelope, gossip_disconnect_peer, gossip_encode_envelope, gossip_get_key_lineage,
+    gossip_get_node_identity, gossip_get_peers, gossip_get_session, gossip_get_stats,
+    gossip_get_version, gossip_init, gossip_init_with_lineage, gossip_key_commitment,
+    gossip_now_ms, gossip_process_handshake_bytes, gossip_publish, gossip_recover_lineage,
+    gossip_rotate_keys, gossip_rotate_keys_under_id, gossip_verify_envelope,
+    gossip_verify_envelope_from_lineage, gossip_verify_key_lineage, gossip_verify_signature,
 };
 
 pub use config::GossipConfig;
@@ -111,10 +96,9 @@ pub use rotation::{
     key_commitment_pqc, KeyLineage, KeyRotation, SIG_CTX_KEY_POSSESSION, SIG_CTX_KEY_ROTATION,
 };
 pub use types::{
-    GossipEnvelope, GossipStats, HandshakeAck, HandshakeFinish, HandshakeFinishAck,
-    HandshakeProbe, MessageKind, NodeIdentityPublic, PayloadType, PeerInfo,
-    HANDSHAKE_ACK_MAGIC, HANDSHAKE_FINISH_ACK_MAGIC, HANDSHAKE_FINISH_MAGIC,
-    HANDSHAKE_PROBE_MAGIC, HKDF_INFO_SESSION, SHAKE256_DOMAIN_SERVER_MAC,
-    SHAKE256_DOMAIN_SESSION, SIG_CTX_HANDSHAKE, SIG_CTX_HANDSHAKE_PQC, SIG_CTX_MESSAGE,
-    SIG_CTX_MESSAGE_PQC, SIG_CTX_NODE_ID,
+    GossipEnvelope, GossipStats, HandshakeAck, HandshakeFinish, HandshakeFinishAck, HandshakeProbe,
+    MessageKind, NodeIdentityPublic, PayloadType, PeerInfo, HANDSHAKE_ACK_MAGIC,
+    HANDSHAKE_FINISH_ACK_MAGIC, HANDSHAKE_FINISH_MAGIC, HANDSHAKE_PROBE_MAGIC, HKDF_INFO_SESSION,
+    SHAKE256_DOMAIN_SERVER_MAC, SHAKE256_DOMAIN_SESSION, SIG_CTX_HANDSHAKE, SIG_CTX_HANDSHAKE_PQC,
+    SIG_CTX_MESSAGE, SIG_CTX_MESSAGE_PQC, SIG_CTX_NODE_ID,
 };
