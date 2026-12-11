@@ -34,11 +34,16 @@ jobs:
           - sources
     steps:
       - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        id: deny
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
+      - uses: taiki-e/install-action@v2
         with:
-          command: check ${{ matrix.checks }}
-          arguments: --config deny.toml
+          tool: cargo-deny
+      - run: cargo deny --all-features check ${{ matrix.checks }}
+        id: deny
 
   open-issue-on-failure:
     needs: cargo-deny
@@ -48,6 +53,11 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v4
+      - name: Check out neighbouring crates
+        shell: bash
+        env:
+          TOKEN: ${{ secrets.SIBLING_REPO_TOKEN || github.token }}
+        run: bash .github/scripts/siblings.sh
       - name: Open or update issue for failing weekly advisory scan
         uses: actions/github-script@v7
         with:

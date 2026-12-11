@@ -96,6 +96,7 @@ unsafe fn write_ok_bytes(out: i32, data: Vec<u8>) {
 }
 
 /// Write a success result with a fixed-size byte array into the out-slot.
+#[allow(dead_code)]
 unsafe fn write_ok_fixed<const N: usize>(out: i32, data: [u8; N]) {
     let boxed: Box<[u8; N]> = Box::new(data);
     let ptr = Box::into_raw(boxed) as i32;
@@ -154,7 +155,7 @@ pub unsafe extern "C" fn gossip_publish_wasi(
 ) {
     let payload = read_bytes(payload_ptr, payload_len);
     match api::gossip_publish(pt as u8, payload) {
-        Ok(id) => write_ok_fixed::<32>(out, id),
+        Ok(id) => write_ok_bytes(out, id.to_vec()),
         Err(e) => write_err(out, &e),
     }
 }

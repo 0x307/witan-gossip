@@ -19,7 +19,7 @@ clear ownership boundary. You can adopt this one without the other two.
 |---|---|---|
 | **Blockchain Runtime** | Owns consensus, block production, and state machine logic. Calls into the Gossip Runtime to publish messages and receive validated gossip. Has no direct network access. | Not yet published |
 | **Gossip Protocol Runtime** (this repo) | Owns all PQC cryptographic operations and gossip protocol logic. Validates incoming bytes and delivers verified messages to the host. | `witan` — this crate |
-| **Erend-NATS Runtime** | Wraps `async-nats` client functionality. Owns subject routing, JetStream consumer management, and NATS cluster connectivity. | Not yet published |
+| **Erend-NATS Runtime** | A from-scratch NATS client in a WASM component. Owns subject routing and NATS connectivity. | [`erand-nats`](https://crates.io/crates/erand-nats) |
 
 The split is the point: transport concerns and cryptographic concerns evolve on different timelines,
 so a transport change never forces a re-review of the crypto core. See
@@ -29,7 +29,7 @@ an honest account of the risks the split introduces.
 ## What's in this repo
 
 - [`witan/`](witan/) — the `witan` crate: a WASM component implementing the PQC
-  gossip protocol (ML-KEM-768 + X25519 hybrid handshake, ML-DSA-65 signatures, envelope
+  gossip protocol (ML-KEM-768 handshake, ML-DSA-65 signatures, envelope
   sign/verify, deduplication, BFT quorum tracking, replay protection, TTL hop-count management).
   This is the crate published to crates.io.
 - [`wasmtime-test/`](wasmtime-test/) — a multi-instance `wasmtime` test harness that runs a
@@ -42,9 +42,9 @@ an honest account of the risks the split introduces.
 
 ## Key responsibilities of the Gossip Protocol Runtime
 
-- PQC handshake (X25519 + ML-KEM-768 + ML-DSA-65)
+- PQC handshake (ML-KEM-768 + ML-DSA-65)
 - Envelope signing and verification
-- Deduplication (SHA-256 message IDs, 60s TTL cache)
+- Deduplication (SHA3-512 message IDs, 60s TTL cache)
 - Quorum tracking (≥2/3 BFT threshold)
 - Replay protection (±30s window)
 - TTL hop count management
@@ -54,23 +54,26 @@ interface, build instructions, and API reference.
 
 ## What runs today vs. what is designed
 
-**Runs today, and is exercised in CI on every push:**
+**Implemented, with tests in this repository.** CI is set up for these checks; no run is recorded for 0.3.0 yet:
 
 - The native Rust library, with 10 integration tests covering identity generation and
   derivation from seeds, ML-DSA-65 sign/verify, envelope round-trip, replay detection, the
   dedup cache, the quorum tracker, the full 4-message handshake, and config validation.
 - The `wasm32-wasip2` build, emitting a WASM Component that exports
   `witan:gossip/gossip-protocol@0.1.0`. CI asserts the export exists on the built artifact.
-- A 3-node in-process `wasmtime` mesh driving the component through mutual handshakes,
-  envelope signing, cross-node verification, and disconnect.
-- Key rotation under a stable node id (`key-lineage` interface, since 0.2.2). The harness drives it
-  through the component: rotate, verify against the lineage, refuse an uncommitted key, restart on
-  the new keys. It also instantiates the component from a host built against the 0.2.1 WIT.
+- Key rotation under a stable node id (`key-lineage` interface, since 0.2.2).
 - `cargo component build` as an equivalent path via `wasm32-wasip1` plus an adapter.
 - The deprecated `wasi-abi` C-ABI surface, built both in isolation and alongside the
   component export.
 - The published crate itself: CI packages it and rebuilds those exact bytes for
   `wasm32-wasip2`, because a native-only `--dry-run` cannot see code behind a `cfg`.
+
+**Not yet verified:**
+
+- The 3-node in-process `wasmtime` harness has been updated for the 0.3.0 seed size, but no passing
+  run is recorded for the component-level handshake, messaging and key-rotation checks.
+
+**Digest profiles.** The default, `pure-pqc`, uses SHA3-512 and SHAKE-256 (wire version 2). A `hybrid` profile keeps the earlier SHA-256, HKDF and HMAC construction (wire version 1) for migration. "Hybrid" here refers to the hash functions only: key exchange is ML-KEM-768 alone in both. The `hybrid` Cargo feature is compiled in by default, but a node only uses or accepts it when configured to (`crypto_profile`, `accept_hybrid_bridge`).
 
 **Designed, or deliberately left to the host:**
 
@@ -87,7 +90,7 @@ interface, build instructions, and API reference.
 - **Go and Python bindings are generatable but not shipped** as first-party worked examples,
   and no `.proto` ships for the gRPC path. See
   [`docs/crates.io/roadmap.md`](docs/crates.io/roadmap.md).
-- **The two sibling runtimes** in the table above are not published.
+- **The Blockchain Runtime** in the table above is not published.
 
 ## Building
 
@@ -122,7 +125,7 @@ from your own wasm component, disable the default `component` feature so its
 interface doesn't become part of *your* component's public surface:
 
 ```toml
-witan = { version = "0.1", default-features = false }
+witan = { version = "0.3", default-features = false }
 ```
 
 The full Rust API stays available either way. See

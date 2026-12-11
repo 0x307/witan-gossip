@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::GossipError;
+use crate::profile::CryptoProfile;
 
 /// Configuration for the gossip component.
 ///
@@ -14,7 +15,7 @@ pub struct GossipConfig {
     pub node_id: Option<String>,
 
     /// Optional KEM seed as hex string.
-    /// Must be 96 bytes (192 hex chars): 32 x25519 + 64 mlkem secret.
+    /// Must be 64 bytes (128 hex chars): pure FIPS 203 ML-KEM-768 `[d || z]` seed.
     /// If None, generates fresh ephemeral keypair.
     pub kem_seed_hex: Option<String>,
 
@@ -52,13 +53,22 @@ pub struct GossipConfig {
 
     /// Default TTL hop count for new envelopes. Default: 8.
     pub default_ttl: Option<u8>,
+
+    /// Cryptographic hash/KDF/MAC profile. Default: [`CryptoProfile::PurePqc`] (`SHA3-512` + `SHAKE-256`).
+    #[serde(default)]
+    pub crypto_profile: Option<CryptoProfile>,
+
+    /// When running under [`CryptoProfile::PurePqc`], whether to also accept incoming v1 `Hybrid`
+    /// (`SHA-256` / `HKDF-SHA256`) envelopes and handshakes during migration. Default: `false`.
+    #[serde(default)]
+    pub accept_hybrid_bridge: Option<bool>,
 }
 
 /// Resolved configuration with all defaults applied.
 #[derive(Debug, Clone)]
 pub struct ResolvedConfig {
     pub node_id_override: Option<String>,
-    pub kem_seed: Option<Vec<u8>>,   // decoded from hex, 96 bytes
+    pub kem_seed: Option<Vec<u8>>,   // decoded from hex, 64 bytes (ML-KEM-768)
     pub sig_seed: Option<Vec<u8>>,   // decoded from hex, 32 bytes
     pub key_epoch: String,
     pub mesh_n: u8,
@@ -70,6 +80,8 @@ pub struct ResolvedConfig {
     pub quorum_fraction: f64,
     pub replay_window_ms: u64,
     pub default_ttl: u8,
+    pub crypto_profile: CryptoProfile,
+    pub accept_hybrid_bridge: bool,
 }
 
 impl GossipConfig {
@@ -85,9 +97,9 @@ impl GossipConfig {
         let kem_seed = if let Some(hex_str) = self.kem_seed_hex {
             let bytes = hex::decode(&hex_str)
                 .map_err(|e| GossipError::ConfigError(format!("kem_seed_hex decode error: {e}")))?;
-            if bytes.len() != 96 {
+            if bytes.len() != 64 {
                 return Err(GossipError::ConfigError(format!(
-                    "kem_seed_hex must be 96 bytes (192 hex chars), got {} bytes",
+                    "kem_seed_hex must be 64 bytes (128 hex chars), got {} bytes",
                     bytes.len()
                 )));
             }
@@ -133,6 +145,13 @@ impl GossipConfig {
             ));
         }
 
+        let crypto_profile = self.crypto_profile.unwrap_or(CryptoProfile::PurePqc);
+        crypto_profile.ensure_compiled()?;
+        let accept_hybrid_bridge = self.accept_hybrid_bridge.unwrap_or(false);
+        if accept_hybrid_bridge {
+            CryptoProfile::Hybrid.ensure_compiled()?;
+        }
+
         Ok(ResolvedConfig {
             node_id_override: self.node_id,
             kem_seed,
@@ -147,6 +166,8 @@ impl GossipConfig {
             quorum_fraction,
             replay_window_ms: self.replay_window_ms.unwrap_or(30_000),
             default_ttl: self.default_ttl.unwrap_or(8),
+            crypto_profile,
+            accept_hybrid_bridge,
         })
     }
 }

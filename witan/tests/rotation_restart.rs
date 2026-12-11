@@ -7,14 +7,12 @@ use witan::rotation::KeyLineage;
 use witan::*;
 
 fn seeds(n: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut kem = vec![n; 32];
-    kem.extend(vec![n.wrapping_add(100); 64]);
-    (kem, vec![n.wrapping_add(200); 32])
+    (vec![n.wrapping_add(100); 64], vec![n.wrapping_add(200); 32])
 }
 
 fn ident(n: u8) -> NodeIdentity {
     let (kem, sig) = seeds(n);
-    NodeIdentity::from_seeds(&kem[..32], &kem[32..], &sig, &format!("epoch-{n}")).unwrap()
+    NodeIdentity::from_seeds(&kem, &sig, &format!("epoch-{n}")).unwrap()
 }
 
 fn config_for(n: u8) -> String {

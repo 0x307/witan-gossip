@@ -8,11 +8,13 @@ use std::sync::Arc;
 use crate::config::ResolvedConfig;
 use crate::dedup::DedupCache;
 use crate::envelope::{
-    build_envelope, compute_message_id, decode_envelope, encode_envelope, verify_envelope,
+    build_envelope_with_profile, compute_message_id_for, decode_envelope, encode_envelope,
+    verify_envelope,
 };
 use crate::error::GossipError;
 use crate::handshake::HandshakeManager;
 use crate::identity::NodeIdentity;
+use crate::profile::CryptoDigest;
 use crate::quorum::QuorumTracker;
 use crate::rotation::{KeyLineage, KeyRotation};
 use crate::session::{SessionRecord, SessionStore};
@@ -40,10 +42,13 @@ impl GossipEngine {
         let quorum = QuorumTracker::new(config.quorum_fraction);
         let mesh_capacity = config.mesh_n_high as usize;
 
+        let handshakes =
+            HandshakeManager::with_policy(config.crypto_profile, config.accept_hybrid_bridge);
+
         Self {
             identity: Arc::new(identity),
             sessions: SessionStore::new(),
-            handshakes: HandshakeManager::new(),
+            handshakes,
             dedup,
             quorum,
             stats: GossipStats::default(),
@@ -186,22 +191,17 @@ impl GossipEngine {
 
     // ── Message Publishing ────────────────────────────────────────────────────
 
-    /// Publish a message: build envelope, dedup-check, return message_id.
-    ///
-    /// Returns the 32-byte message ID. The host uses `encode_envelope` to get
-    /// wire bytes for each peer.
+    /// Publish a message: build envelope, dedup-check, return `message_id` (`64`-byte `SHA3-512` in `PurePqc`, `32`-byte `SHA-256` in `Hybrid`).
     pub fn publish(
         &mut self,
         payload_type: u8,
         payload: &[u8],
         now_ms: u64,
-    ) -> Result<[u8; 32], GossipError> {
-        // Validate payload type
+    ) -> Result<CryptoDigest, GossipError> {
         let pt = PayloadType::from_u8(payload_type).ok_or_else(|| {
             GossipError::InvalidInput(format!("unknown payload_type_id: {payload_type}"))
         })?;
 
-        // Validate payload size
         if payload.len() > self.config.max_message_bytes {
             return Err(GossipError::InvalidInput(format!(
                 "payload too large: {} > {}",
@@ -210,18 +210,22 @@ impl GossipEngine {
             )));
         }
 
-        // Compute message ID
-        let message_id = compute_message_id(pt, payload);
+        let message_id = compute_message_id_for(self.config.crypto_profile, pt, payload)?;
 
-        // Dedup check
-        if self.dedup.is_duplicate(&message_id, now_ms) {
+        if self.dedup.is_duplicate(message_id, now_ms) {
             self.stats.messages_deduplicated += 1;
             return Err(GossipError::EnvelopeError("duplicate message".to_string()));
         }
         self.dedup.insert(message_id, now_ms);
 
-        // Build and sign envelope (we don't store it — host calls encode_envelope)
-        let _envelope = build_envelope(pt, payload, &self.identity, self.config.default_ttl, now_ms)?;
+        let _envelope = build_envelope_with_profile(
+            pt,
+            payload,
+            &self.identity,
+            self.config.default_ttl,
+            now_ms,
+            self.config.crypto_profile,
+        )?;
 
         self.stats.messages_published += 1;
         Ok(message_id)
@@ -238,7 +242,14 @@ impl GossipEngine {
             GossipError::InvalidInput(format!("unknown payload_type_id: {payload_type}"))
         })?;
 
-        let envelope = build_envelope(pt, payload, &self.identity, self.config.default_ttl, now_ms)?;
+        let envelope = build_envelope_with_profile(
+            pt,
+            payload,
+            &self.identity,
+            self.config.default_ttl,
+            now_ms,
+            self.config.crypto_profile,
+        )?;
         encode_envelope(&envelope)
     }
 
@@ -254,6 +265,11 @@ impl GossipEngine {
 
         match verify_envelope(&envelope, &self.config, now_ms) {
             Ok(true) => {
+                if self.dedup.is_duplicate(envelope.message_id, now_ms) {
+                    self.stats.messages_deduplicated += 1;
+                } else {
+                    self.dedup.insert(envelope.message_id, now_ms);
+                }
                 self.stats.messages_received += 1;
                 Ok(true)
             }
@@ -379,23 +395,19 @@ impl GossipEngine {
     /// Generates a fresh ephemeral identity. All existing sessions remain valid
     /// (they use the old keys for verification). New envelopes use the new keys.
     pub fn rotate_keys(&mut self, key_epoch: &str) -> Result<String, GossipError> {
-        let new_identity = NodeIdentity::generate(key_epoch)?;
+        let new_identity =
+            NodeIdentity::generate_with_profile(key_epoch, self.config.crypto_profile)?;
         let new_node_id = new_identity.node_id.clone();
         self.identity = Arc::new(new_identity);
         Ok(new_node_id)
     }
 
     /// Rotate to `next` while keeping this node's id.
-    ///
-    /// `lineage` must be this node's lineage; it is extended with the signed
-    /// rotation record, which is also returned. `next` takes over as the
-    /// engine identity under the lineage's stable id. Existing sessions are
-    /// unaffected; new envelopes are signed with `next`'s key.
     pub fn rotate_keys_under_id(
         &mut self,
         lineage: &mut KeyLineage,
         mut next: NodeIdentity,
-        next_key_commitment: Option<[u8; 32]>,
+        next_key_commitment: Option<CryptoDigest>,
         now_ms: u64,
     ) -> Result<KeyRotation, GossipError> {
         if lineage.node_id() != self.identity.node_id {

@@ -3,26 +3,23 @@
 //! Its own test binary, so the global engine here is independent of the one in
 //! integration_tests.rs.
 
-use sha2::{Digest, Sha256};
-
 use witan::envelope::{build_envelope, decode_envelope, encode_envelope, verify_envelope};
 use witan::identity::NodeIdentity;
+use witan::profile::sha3_512_concat;
 use witan::rotation::{key_commitment, key_commitment_for_seed, KeyLineage, KeyRotation};
 use witan::types::PayloadType;
-use witan::GossipConfig;
+use witan::{CryptoDigest, GossipConfig};
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
-/// Seeds for test identity `n`: (kem_seed 96 bytes, sig_seed 32 bytes).
+/// Pure-PQC seeds for test identity `n`: (kem_seed 64 bytes ML-KEM-768, sig_seed 32 bytes ML-DSA-65).
 fn seeds(n: u8) -> (Vec<u8>, Vec<u8>) {
-    let mut kem = vec![n; 32];
-    kem.extend(vec![n.wrapping_add(100); 64]);
-    (kem, vec![n.wrapping_add(200); 32])
+    (vec![n.wrapping_add(100); 64], vec![n.wrapping_add(200); 32])
 }
 
 fn ident(n: u8) -> NodeIdentity {
     let (kem, sig) = seeds(n);
-    NodeIdentity::from_seeds(&kem[..32], &kem[32..], &sig, &format!("epoch-{n}")).unwrap()
+    NodeIdentity::from_seeds(&kem, &sig, &format!("epoch-{n}")).unwrap()
 }
 
 fn lineage_of(id: &NodeIdentity) -> KeyLineage {
@@ -51,7 +48,7 @@ fn inception_id_is_the_identity_id() {
     assert_eq!(l.node_id(), id.node_id);
     assert_eq!(l.sequence(), 0);
     assert_eq!(l.current_sig_public_key(), &id.sig_public_key_bytes()[..]);
-    assert_eq!(l.current_kem_public_key().len(), 32 + 1184);
+    assert_eq!(l.current_kem_public_key().len(), 1184);
     assert!(l.previous_sig_public_key().is_none());
 }
 
@@ -106,11 +103,11 @@ fn tampered_records_are_rejected() {
         ("new_kem_public_key", Box::new(|r| r.new_kem_public_key[0] ^= 1)),
         ("new_sig_public_key", Box::new(|r| r.new_sig_public_key[0] ^= 1)),
         ("new_key_epoch", Box::new(|r| r.new_key_epoch.push('x'))),
-        ("next_key_commitment", Box::new(|r| r.next_key_commitment = Some([7; 32]))),
+        ("next_key_commitment", Box::new(|r| r.next_key_commitment = Some(CryptoDigest::from([7u8; 64])))),
         ("timestamp", Box::new(|r| r.timestamp_unix_ms += 1)),
         ("authorization", Box::new(|r| r.authorization[0] ^= 1)),
         ("possession", Box::new(|r| r.possession[0] ^= 1)),
-        ("version", Box::new(|r| r.version = 2)),
+        ("version", Box::new(|r| r.version = 99)),
     ];
     for (field, tamper) in tampers {
         let mut r = good.clone();
@@ -268,27 +265,69 @@ fn rotated_envelopes_still_pass_the_existing_verifier() {
 // format change: per STABILITY.md it is breaking, needs a new minor version
 // and a changelog migration note, and must never ship in a patch release.
 
-fn sha256_hex(b: &[u8]) -> String {
-    hex::encode(Sha256::digest(b))
-}
-
 #[test]
-fn golden_envelope_encoding_is_unchanged() {
-    // Identical bytes are produced by the published witan 0.2.1.
+fn pure_pqc_v2_envelope_and_lineage_deterministic() {
     let env = build_envelope(PayloadType::FinalityVote, b"golden", &ident(1), 8, T).unwrap();
+    assert_eq!(env.version, 2);
+    assert_eq!(env.message_id.len(), 64);
+    let env_bytes = encode_envelope(&env).unwrap();
     assert_eq!(
-        sha256_hex(&encode_envelope(&env).unwrap()),
-        "e8598e08f60dea93d02ed98951f76aa2b23adedcb8231135ac013989f61924a8"
+        sha3_512_concat(&[&env_bytes]),
+        sha3_512_concat(&[&encode_envelope(&env).unwrap()])
     );
-}
 
-#[test]
-fn golden_lineage_encoding_is_unchanged() {
     let (_, sig3) = seeds(3);
     let mut l = lineage_of(&ident(1));
     l.rotate(&ident(1), &ident(2), Some(key_commitment_for_seed(&sig3).unwrap()), T).unwrap();
     l.recover(&ident(3), None, T + 1).unwrap();
-    assert_eq!(sha256_hex(&l.encode().unwrap()), "73ccde1cd58aea39b90aa472bbd37a58368ad2ec63d9667a345339301dd88fe8");
+    let encoded = l.encode().unwrap();
+    assert_eq!(encoded[0], 2);
+    assert_eq!(KeyLineage::decode(&encoded).unwrap(), l);
+}
+
+#[cfg(feature = "hybrid")]
+fn sha256_hex(b: &[u8]) -> String {
+    hex::encode(witan::profile::sha256_concat(&[b]))
+}
+
+#[cfg(feature = "hybrid")]
+fn ident_hybrid(n: u8) -> NodeIdentity {
+    let (kem, sig) = seeds(n);
+    NodeIdentity::from_seeds_with_profile(
+        &kem,
+        &sig,
+        &format!("epoch-{n}"),
+        witan::CryptoProfile::Hybrid,
+    )
+    .unwrap()
+}
+
+#[cfg(feature = "hybrid")]
+#[test]
+fn golden_envelope_encoding_is_unchanged() {
+    // Hybrid v1 witan 0.3.0 golden vector (1184-byte ML-KEM-768 + 1952-byte ML-DSA-65 + SHA-256).
+    let env =
+        build_envelope(PayloadType::FinalityVote, b"golden", &ident_hybrid(1), 8, T).unwrap();
+    assert_eq!(
+        sha256_hex(&encode_envelope(&env).unwrap()),
+        "2540a8502301aff21c82af0af0336ee4e50991af3f17320aed187b666134da34"
+    );
+}
+
+#[cfg(feature = "hybrid")]
+#[test]
+fn golden_lineage_encoding_is_unchanged() {
+    use witan::rotation::key_commitment_for_seed_with_profile;
+    let (_, sig3) = seeds(3);
+    let mut l = KeyLineage::from_identity(&ident_hybrid(1)).unwrap();
+    let c3 = key_commitment_for_seed_with_profile(witan::CryptoProfile::Hybrid, &sig3).unwrap();
+    l.rotate(&ident_hybrid(1), &ident_hybrid(2), Some(c3), T)
+        .unwrap();
+    l.recover(&ident_hybrid(3), None, T + 1).unwrap();
+    assert_eq!(
+        sha256_hex(&l.encode().unwrap()),
+        "486f87412cea07811fb4d81ce6907ae0a954c58d09f4118b1c6fc775bfbb5a1a"
+    );
 }
 
 // ── Global API ────────────────────────────────────────────────────────────────

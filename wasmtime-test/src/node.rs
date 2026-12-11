@@ -198,8 +198,8 @@ impl GossipNode {
 
     // ── Messaging ─────────────────────────────────────────────────────────────
 
-    /// Publish a message, returning its 32-byte message ID.
-    pub fn publish(&mut self, payload_type: u8, payload: &[u8]) -> Result<[u8; 32]> {
+    /// Publish a message, returning its 64-byte `SHA3-512` (`PurePqc`) message ID.
+    pub fn publish(&mut self, payload_type: u8, payload: &[u8]) -> Result<[u8; 64]> {
         let id = self
             .bindings
             .witan_gossip_gossip_protocol()
@@ -207,7 +207,7 @@ impl GossipNode {
             .map_err(|e| err("gossip_publish", e))?;
         id.as_slice()
             .try_into()
-            .with_context(|| format!("expected a 32-byte message ID, got {} bytes", id.len()))
+            .with_context(|| format!("expected a 64-byte SHA3-512 message ID, got {} bytes", id.len()))
     }
 
     /// Encode a signed envelope for wire transmission.

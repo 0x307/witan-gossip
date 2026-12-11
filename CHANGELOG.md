@@ -7,7 +7,15 @@ adheres to the breaking-change and deprecation rules in
 [`STABILITY.md`](./STABILITY.md) rather than strict SemVer prior to `1.0.0` — see that
 document for what counts as breaking inside `0.x`.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-09
+
+### Changed (Breaking Wire & Seed Migration — Pure Post-Quantum)
+- **Zero Classical Cryptography:** Purged `pqc-kem 0.2` (`X25519` hybrid KEM, `x25519-dalek`, `curve25519-dalek`). `NodeIdentity`, `HandshakeManager`, and `KeyLineage` now use **pure FIPS 203 `ML-KEM-768`** (`64`-byte seed `[d || z]`, `1184`-byte public key, `1088`-byte ciphertext) and **`pqc-sig 0.5.3` (`ML-DSA-65`)**.
+- **Migration note:** `kem_seed` / `kem_seed_hex` is now `64` bytes (`128` hex chars) instead of `96` bytes; canonical KEM public keys in `KeyLineage` and `node_id = SHA-256(mlkem768_pk || mldsa65_pk)` are `1184` bytes instead of `1216` bytes; `HKDF_INFO_SESSION` is `"witan-ml-kem-768-v2"`.
+- `verify_envelope` now rejects future-dated timestamps outside `±replay_window_ms`, and `GossipEngine::verify_envelope_bytes` records verified `message_id`s in the deduplication cache.
+
+### Added
+- **Unified `witan::secure` Application-Security Pipeline**: `SecureFrame` (signed `timestamp`, `ttl`, `sender`, `boot_id`, `seq`, `key_epoch`, `credential_digest`), `SecureNode`, `AdmissionPolicy`, sliding `(sender, boot_id)` sequence replay defense, bounded LRU+TTL seen-cache, `AckBody` BFT `QuorumTracker`, and age-free `HistoricalVerifier` (`AsOfQuery`) for archived stream verification.
 
 ### Fixed
 

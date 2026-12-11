@@ -79,7 +79,7 @@ interface gossip-protocol {
     record peer-info {
         /// Network address of the peer (e.g. "127.0.0.1:9000").
         addr: string,
-        /// Peer's node ID (SHA-256 of their KEM+SIG public keys, hex).
+        /// Peer's node ID (SHA3-512 of their ML-KEM-768 + ML-DSA-65 public keys in PurePqc, hex).
         node-id: string,
         /// Active session ID for this peer connection (hex).
         session-id: string,
@@ -90,9 +90,9 @@ interface gossip-protocol {
     /// Shape of the JSON object returned by `gossip-get-node-identity`.
     /// Mirrors `NodeIdentityPublic` in src/types.rs.
     record node-identity-public {
-        /// Node identifier (64-char hex).
+        /// Node identifier (128-char hex in PurePqc; 64-char hex in Hybrid).
         node-id: string,
-        /// HybridPublicKey as JSON — X25519 and ML-KEM-768 components.
+        /// KemPublicKey as JSON — pure FIPS 203 ML-KEM-768 encapsulation key.
         kem-public-key-json: string,
         /// ML-DSA-65 public key as lowercase hex (1952 bytes = 3904 chars).
         sig-public-key-hex: string,
@@ -102,7 +102,7 @@ interface gossip-protocol {
 
     /// Shape of the JSON object returned by `gossip-get-session`.
     record session-record {
-        /// Session ID (64-char hex), derived via HKDF-SHA256.
+        /// Session ID (128-char hex via NIST SP 800-185 KMAC256 in PurePqc; 64-char hex via HKDF-SHA256 in Hybrid).
         session-id: string,
         /// Network address of the peer.
         peer-addr: string,

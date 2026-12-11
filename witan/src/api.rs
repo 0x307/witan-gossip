@@ -10,7 +10,8 @@ use crate::config::GossipConfig;
 use crate::error::GossipError;
 use crate::gossip::GossipEngine;
 use crate::identity::NodeIdentity;
-use crate::rotation::{key_commitment_for_seed, KeyLineage};
+use crate::profile::{CryptoDigest, CryptoProfile};
+use crate::rotation::{key_commitment_for_seed_with_profile, KeyLineage};
 
 // ── Global State ──────────────────────────────────────────────────────────────
 
@@ -87,12 +88,14 @@ pub fn gossip_init(config_json: &str) -> Result<(), GossipError> {
     let identity = if let (Some(kem_seed), Some(sig_seed)) =
         (&resolved.kem_seed, &resolved.sig_seed)
     {
-        // Restore from seeds: kem_seed = 96 bytes (32 x25519 + 64 mlkem)
-        let x25519_seed = &kem_seed[..32];
-        let mlkem_seed = &kem_seed[32..96];
-        NodeIdentity::from_seeds(x25519_seed, mlkem_seed, sig_seed, &resolved.key_epoch)?
+        NodeIdentity::from_seeds_with_profile(
+            kem_seed,
+            sig_seed,
+            &resolved.key_epoch,
+            resolved.crypto_profile,
+        )?
     } else {
-        NodeIdentity::generate(&resolved.key_epoch)?
+        NodeIdentity::generate_with_profile(&resolved.key_epoch, resolved.crypto_profile)?
     };
 
     let lineage = KeyLineage::from_identity(&identity)?;
@@ -118,10 +121,13 @@ pub fn gossip_init_with_lineage(config_json: &str, lineage_bytes: &[u8]) -> Resu
                 .to_string(),
         ));
     };
-    let mut identity =
-        NodeIdentity::from_seeds(&kem_seed[..32], &kem_seed[32..96], sig_seed, &resolved.key_epoch)?;
-
     let lineage = KeyLineage::decode(lineage_bytes)?;
+    let mut identity = NodeIdentity::from_seeds_with_profile(
+        kem_seed,
+        sig_seed,
+        &resolved.key_epoch,
+        lineage.profile(),
+    )?;
     if identity.sig_public_key_bytes() != lineage.current_sig_public_key()
         || identity.kem_public_key_canonical_bytes()? != lineage.current_kem_public_key()
     {
@@ -155,8 +161,8 @@ fn install(
 
 /// Publish a message to the gossip mesh.
 ///
-/// Returns the 32-byte message ID.
-pub fn gossip_publish(payload_type: u8, payload: &[u8]) -> Result<[u8; 32], GossipError> {
+/// Returns the message ID (`64`-byte `SHA3-512` in `PurePqc`, `32`-byte `SHA-256` in `Hybrid`).
+pub fn gossip_publish(payload_type: u8, payload: &[u8]) -> Result<CryptoDigest, GossipError> {
     let now_ms = current_time_unix_ms();
     with_engine(|engine| engine.publish(payload_type, payload, now_ms))
 }
@@ -283,7 +289,7 @@ pub fn gossip_rotate_keys() -> Result<String, GossipError> {
     })
 }
 
-/// Rotate to the keys `kem_seed` (96 bytes) and `sig_seed` (32 bytes) produce,
+/// Rotate to the keys `kem_seed` (64 bytes) and `sig_seed` (32 bytes) produce,
 /// keeping this node's id. Returns the updated encoded lineage, which the host
 /// must persist (it is needed to restart, see [`gossip_init_with_lineage`])
 /// and distribute to peers that pin this node.
@@ -297,13 +303,13 @@ pub fn gossip_rotate_keys_under_id(
     key_epoch: &str,
     next_key_commitment: Option<&[u8]>,
 ) -> Result<Vec<u8>, GossipError> {
-    let next = identity_from_seed_bytes(kem_seed, sig_seed, key_epoch)?;
     let commitment = parse_commitment(next_key_commitment)?;
     let now_ms = current_time_unix_ms();
     with_engine(|engine| {
         with_lineage(|l| {
             let lineage = l.as_mut().ok_or(GossipError::NotInitialized)?;
-            // Work on a copy so a failed rotation leaves the stored lineage intact.
+            let next =
+                identity_from_seed_bytes(kem_seed, sig_seed, key_epoch, lineage.profile())?;
             let mut updated = lineage.clone();
             engine.rotate_keys_under_id(&mut updated, next, commitment, now_ms)?;
             let bytes = updated.encode()?;
@@ -325,8 +331,12 @@ pub fn gossip_recover_lineage(
     next_key_commitment: Option<&[u8]>,
 ) -> Result<Vec<u8>, GossipError> {
     let mut lineage = KeyLineage::decode(lineage_bytes)?;
-    let next = identity_from_seed_bytes(kem_seed, sig_seed, key_epoch)?;
-    lineage.recover(&next, parse_commitment(next_key_commitment)?, current_time_unix_ms())?;
+    let next = identity_from_seed_bytes(kem_seed, sig_seed, key_epoch, lineage.profile())?;
+    lineage.recover(
+        &next,
+        parse_commitment(next_key_commitment)?,
+        current_time_unix_ms(),
+    )?;
     lineage.encode()
 }
 
@@ -347,7 +357,7 @@ pub fn gossip_verify_key_lineage(lineage_bytes: &[u8]) -> Result<String, GossipE
         "sig_public_key_hex": hex::encode(lineage.current_sig_public_key()),
         "kem_public_key_hex": hex::encode(lineage.current_kem_public_key()),
         "key_epoch": lineage.current_key_epoch(),
-        "next_key_commitment_hex": lineage.next_key_commitment().map(hex::encode),
+        "next_key_commitment_hex": lineage.next_key_commitment().map(|c| c.to_hex()),
     });
     serde_json::to_string(&summary)
         .map_err(|e| GossipError::SerializationError(format!("JSON serialize: {e}")))
@@ -374,17 +384,22 @@ pub fn gossip_verify_envelope_from_lineage(
 /// Pre-rotation commitment to the signing key `sig_seed` (32 bytes) produces.
 /// Stateless: needs no `gossip_init`.
 pub fn gossip_key_commitment(sig_seed: &[u8]) -> Result<Vec<u8>, GossipError> {
-    key_commitment_for_seed(sig_seed).map(|c| c.to_vec())
+    let profile = GOSSIP_STATE
+        .get()
+        .and_then(|m| m.lock().ok().map(|e| e.config.crypto_profile))
+        .unwrap_or(CryptoProfile::PurePqc);
+    key_commitment_for_seed_with_profile(profile, sig_seed).map(|c| c.to_vec())
 }
 
 fn identity_from_seed_bytes(
     kem_seed: &[u8],
     sig_seed: &[u8],
     key_epoch: &str,
+    profile: CryptoProfile,
 ) -> Result<NodeIdentity, GossipError> {
-    if kem_seed.len() != 96 {
+    if kem_seed.len() != 64 {
         return Err(GossipError::InvalidInput(format!(
-            "kem_seed must be 96 bytes, got {}",
+            "kem_seed must be 64 bytes, got {}",
             kem_seed.len()
         )));
     }
@@ -394,19 +409,11 @@ fn identity_from_seed_bytes(
             sig_seed.len()
         )));
     }
-    NodeIdentity::from_seeds(&kem_seed[..32], &kem_seed[32..], sig_seed, key_epoch)
+    NodeIdentity::from_seeds_with_profile(kem_seed, sig_seed, key_epoch, profile)
 }
 
-fn parse_commitment(c: Option<&[u8]>) -> Result<Option<[u8; 32]>, GossipError> {
-    c.map(|b| {
-        b.try_into().map_err(|_| {
-            GossipError::InvalidInput(format!(
-                "next_key_commitment must be 32 bytes, got {}",
-                b.len()
-            ))
-        })
-    })
-    .transpose()
+fn parse_commitment(c: Option<&[u8]>) -> Result<Option<CryptoDigest>, GossipError> {
+    c.map(CryptoDigest::try_from_slice).transpose()
 }
 
 /// Get the current Unix timestamp in milliseconds.
