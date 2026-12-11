@@ -41,7 +41,7 @@ config to derive a deterministic identity from a seed you control:
 
 ```json
 {
-  "kem_seed_hex": "…192 hex chars, from your KMS/HSM…",
+  "kem_seed_hex": "…128 hex chars, from your KMS/HSM…",
   "sig_seed_hex": "…64 hex chars, from your KMS/HSM…",
   "key_epoch": "validator-epoch-7"
 }
