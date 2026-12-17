@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-kem"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64ct",
  "bs58",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "pqc-sig"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64ct",
  "bs58",
@@ -2644,7 +2644,7 @@ dependencies = [
 
 [[package]]
 name = "witan"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bincode",
  "chacha20poly1305",
