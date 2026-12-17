@@ -1,6 +1,6 @@
 [package]
 name = "witan"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.87"
 description = "Pure post-quantum gossip protocol engine (FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65) with double-verified SecureFrame envelopes, admission policy, BFT quorum, historical verification, and WASM Component Model support"

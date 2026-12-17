@@ -1,5 +1,7 @@
 # witan
 
+Part of the [Hx4 Open-Source Primitives](https://0x307.com/crates), memory-safe Rust and WebAssembly cryptography built by 0x307.
+
 **The post-quantum-native gossip protocol engine for blockchains and mesh networks.**
 
 [![Crates.io](https://img.shields.io/crates/v/witan.svg)](https://crates.io/crates/witan)

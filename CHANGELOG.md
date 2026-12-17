@@ -7,6 +7,10 @@ adheres to the breaking-change and deprecation rules in
 [`STABILITY.md`](./STABILITY.md) rather than strict SemVer prior to `1.0.0` — see that
 document for what counts as breaking inside `0.x`.
 
+## [0.3.1] - 2026-12-17
+
+- Documentation and metadata refresh: README banner and links (0x307.com/crates). No API or code change.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed (Breaking Wire & Seed Migration — Pure Post-Quantum)
