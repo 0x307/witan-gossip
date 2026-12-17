@@ -1,5 +1,7 @@
 # Witan
 
+Part of the [Hx4 Open-Source Primitives](https://0x307.com/crates), memory-safe Rust and WebAssembly cryptography built by 0x307.
+
 A post-quantum cryptography (PQC) gossip protocol engine, compiled as a
 [WASM Component Model](https://component-model.bytecodealliance.org/) component. It provides
 epidemic broadcast messaging with quantum-resistant cryptographic guarantees for
