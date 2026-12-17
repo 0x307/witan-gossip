@@ -30,7 +30,7 @@ pqc-kem = { version = "0.4.0", path = "../../pqc-kem", default-features = false,
 pqc-sig = { version = "0.6.0", path = "../../pqc-sig", default-features = false, features = ["std", "ml-dsa", "slh-dsa"] }
 
 # Canonical NIST SP 800-185 KMAC256, SP 800-227 KEM KDF, Transcript, and 1-byte TaggedDigest
-pqc-certs = { version = "0.2.0", path = "../../pqc-certs", default-features = false, features = ["std", "ml-dsa", "slh-dsa", "ml-kem"] }
+pqc-certs = { version = "0.3.0", path = "../../pqc-certs", default-features = false, features = ["std", "ml-dsa", "slh-dsa", "ml-kem"] }
 
 # AEAD & constant-time primitives for per-sender committee PCR ratchet envelopes
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "std"] }
