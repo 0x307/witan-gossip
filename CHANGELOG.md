@@ -7,6 +7,17 @@ adheres to the breaking-change and deprecation rules in
 [`STABILITY.md`](./STABILITY.md) rather than strict SemVer prior to `1.0.0` — see that
 document for what counts as breaking inside `0.x`.
 
+## [0.3.2] - 2026-12-18
+
+### Fixed
+
+- `wasi-abi` exports (deprecated, `wasm32` only): `wasi_alloc(0)` called the allocator with a
+  zero-size layout, which is undefined behaviour, and a negative size panicked. It now returns
+  null for any size of 0 or less. `wasi_free` and the input readers treat a null pointer or a
+  non-positive length as empty instead of casting a negative length to `usize`.
+- `Cargo.lock`: wasmtime 48.0.12 for the `wasmtime-test` harness (RUSTSEC-2026-0691, 0692,
+  0693). The published crate does not depend on wasmtime.
+
 ## [0.3.1] - 2026-12-17
 
 - Documentation and metadata refresh: README banner and links (0x307.com/crates). No API or code change.
