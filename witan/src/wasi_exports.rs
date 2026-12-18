@@ -27,6 +27,11 @@ use crate::error::GossipError;
 /// The host uses this to write input data before calling any gossip function.
 #[no_mangle]
 pub unsafe extern "C" fn wasi_alloc(size: i32) -> i32 {
+    // `alloc` with a zero-size layout is undefined behaviour, and a negative
+    // `size` cast to `usize` would panic in `from_size_align`. Return null.
+    if size <= 0 {
+        return 0;
+    }
     let layout = std::alloc::Layout::from_size_align(size as usize, 1)
         .expect("wasi_alloc: invalid layout");
     let ptr = std::alloc::alloc(layout);
@@ -36,7 +41,7 @@ pub unsafe extern "C" fn wasi_alloc(size: i32) -> i32 {
 /// Free `len` bytes at `ptr` previously allocated by [`wasi_alloc`].
 #[no_mangle]
 pub unsafe extern "C" fn wasi_free(ptr: i32, len: i32) {
-    if ptr == 0 || len == 0 {
+    if ptr == 0 || len <= 0 {
         return;
     }
     let layout = std::alloc::Layout::from_size_align(len as usize, 1)
@@ -115,8 +120,11 @@ unsafe fn write_err(out: i32, e: &GossipError) {
 }
 
 /// Read a byte slice from WASM linear memory.
+///
+/// A null pointer or a non-positive length reads as empty: a negative `len`
+/// cast to `usize` would otherwise describe a slice larger than memory.
 unsafe fn read_bytes<'a>(ptr: i32, len: i32) -> &'a [u8] {
-    if len == 0 {
+    if ptr == 0 || len <= 0 {
         return &[];
     }
     std::slice::from_raw_parts(ptr as *const u8, len as usize)
