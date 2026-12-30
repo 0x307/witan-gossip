@@ -51,20 +51,18 @@ fn pex_enforces_sybil_pow_subnet_eclipse_quota_and_nat_diversity() {
 
     // 3. 3rd peer from the SAME /24 subnet MUST be rejected (eclipse quota = 2)!
     let nonce_3 = mint_identity_pow("node-a-eclipse", 1, 10).unwrap();
-    assert!(
-        table
-            .admit_peer(PexPeerRecord {
-                node_id: "node-a-eclipse".into(),
-                endpoint_addr: "198.51.100.3:7000".into(),
-                subnet_bucket: "198.51.100".into(),
-                reachability: NatReachability::Direct,
-                epoch: 1,
-                last_seen_ms: 1_000,
-                pow_nonce: nonce_3,
-                pow_bits: 10,
-            })
-            .is_err()
-    );
+    assert!(table
+        .admit_peer(PexPeerRecord {
+            node_id: "node-a-eclipse".into(),
+            endpoint_addr: "198.51.100.3:7000".into(),
+            subnet_bucket: "198.51.100".into(),
+            reachability: NatReachability::Direct,
+            epoch: 1,
+            last_seen_ms: 1_000,
+            pow_nonce: nonce_3,
+            pow_bits: 10,
+        })
+        .is_err());
 
     // 4. Peer from a distinct subnet with NAT HolePunchCandidate is admitted & selected first in round-robin.
     let nonce_b = mint_identity_pow("node-b-nat", 1, 10).unwrap();
@@ -92,4 +90,47 @@ fn pex_enforces_sybil_pow_subnet_eclipse_quota_and_nat_diversity() {
     assert_eq!(evicted, 2);
     assert_eq!(table.len(), 1);
     assert!(table.get("node-b-nat").is_some());
+}
+
+fn quota_record(node_id: &str, subnet: &str, last_seen_ms: u64) -> PexPeerRecord {
+    PexPeerRecord {
+        node_id: node_id.to_string(),
+        endpoint_addr: "203.0.113.10:4433".to_string(),
+        subnet_bucket: subnet.to_string(),
+        reachability: NatReachability::Direct,
+        epoch: 1,
+        last_seen_ms,
+        pow_nonce: mint_identity_pow(node_id, 1, 10).expect("mint"),
+        pow_bits: 10,
+    }
+}
+
+#[test]
+fn refresh_cannot_move_a_peer_into_a_full_subnet() {
+    let mut table = PeerExchangeTable::new(SybilGuardConfig::default());
+    for i in 0..3 {
+        table
+            .admit_peer(quota_record(&format!("full-{i}"), "203.0.113", 1))
+            .expect("within quota");
+    }
+    let mover = quota_record("mover", "198.51.100", 1);
+    table.admit_peer(mover.clone()).expect("other subnet");
+
+    assert!(table
+        .admit_peer(quota_record("mover", "203.0.113", 2))
+        .is_err());
+    assert_eq!(
+        table.get("mover"),
+        Some(&mover),
+        "rejected move must not change the record"
+    );
+
+    // A peer already in the full subnet can still refresh, and a move to a free subnet works.
+    table
+        .admit_peer(quota_record("full-0", "203.0.113", 5))
+        .expect("refresh in place");
+    assert_eq!(table.get("full-0").map(|p| p.last_seen_ms), Some(5));
+    table
+        .admit_peer(quota_record("mover", "192.0.2", 3))
+        .expect("move to a free subnet");
 }

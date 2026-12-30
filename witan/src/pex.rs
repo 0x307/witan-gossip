@@ -7,6 +7,14 @@
 //! - **Sybil Resistance (`SybilAdmissionGuard`)**: requires SHA3-256 identity Proof-of-Work
 //!   bound to `(node_id, epoch)` AND enforces strict per-subnet (`/24` / prefix) admission quotas
 //!   to resist eclipse attacks from single-subnet Sybil floods.
+//!
+//! # What this module does not verify
+//!
+//! [`PexPeerRecord`] is **not signed**. The proof-of-work covers only `(node_id, epoch)`, so anyone
+//! holding a copy of a record can resubmit it with a different `endpoint_addr`, `subnet_bucket` or
+//! `reachability`, and it replaces the stored one. `subnet_bucket` is whatever the record claims.
+//! Treat table entries as unauthenticated hints: derive `subnet_bucket` from the observed network
+//! address where you can, and confirm the peer's identity in the handshake before trusting it.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -26,7 +34,8 @@ pub enum NatReachability {
     RelayAssisted { relay_addr: String },
 }
 
-/// Signed/verifiable Peer Exchange (PEX) discovery record exchanged during gossip heartbeats.
+/// Unsigned Peer Exchange (PEX) discovery hint. Only the proof-of-work over `(node_id, epoch)` is
+/// checked on admission; see the [module docs](self) for what that leaves unverified.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PexPeerRecord {
     pub node_id: String,
@@ -134,6 +143,10 @@ impl PeerExchangeTable {
     }
 
     /// Admit or refresh a peer after verifying Sybil PoW and per-subnet/global quotas.
+    ///
+    /// A refresh that moves a known peer to another `subnet_bucket` must fit that bucket's quota;
+    /// if it does not, the stored record is left unchanged. The record itself is not authenticated
+    /// (see the [module docs](self)).
     pub fn admit_peer(&mut self, record: PexPeerRecord) -> Result<(), GossipError> {
         if record.node_id.trim().is_empty() || record.subnet_bucket.trim().is_empty() {
             return Err(GossipError::HandshakeError(
@@ -153,13 +166,14 @@ impl PeerExchangeTable {
             self.config.min_pow_bits,
         )?;
 
-        let is_update = self.peers.contains_key(&record.node_id);
-        if !is_update {
-            if self.peers.len() >= self.config.max_total_peers {
-                return Err(GossipError::HandshakeError(
-                    "PEX table capacity reached (Sybil flood guard)".into(),
-                ));
-            }
+        let known = self.peers.get(&record.node_id);
+        if known.is_none() && self.peers.len() >= self.config.max_total_peers {
+            return Err(GossipError::HandshakeError(
+                "PEX table capacity reached (Sybil flood guard)".into(),
+            ));
+        }
+        // Entering a bucket counts against its quota, whether the peer is new or moving.
+        if known.is_none_or(|p| p.subnet_bucket != record.subnet_bucket) {
             let same_subnet = self
                 .peers
                 .values()

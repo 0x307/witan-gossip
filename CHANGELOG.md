@@ -7,6 +7,23 @@ adheres to the breaking-change and deprecation rules in
 [`STABILITY.md`](./STABILITY.md) rather than strict SemVer prior to `1.0.0` — see that
 document for what counts as breaking inside `0.x`.
 
+## [0.3.3] - 2026-12-29
+
+### Added
+
+- `pex` module: `PeerExchangeTable` with proof-of-work admission, per-subnet and total peer
+  limits, stale-peer eviction, and NAT reachability hints. Records are **not signed**: treat
+  entries as hints and confirm identity in the handshake. The module docs list what is not checked.
+- `prepare_forward_envelope` and `GossipEngine::prepare_forward_bytes` decrement `ttl` before
+  rebroadcast, and stop at the final hop.
+- `CommitteeMemberSecret::from_keys` loads separately provisioned committee keys.
+  `CommitteeGroupState` gains `network()` and `local_member_id()`.
+
+### Changed
+
+- `GossipEngine` heartbeat now drops inactive peers from the mesh, and trims the mesh to `mesh_n`
+  when it grows past `mesh_n_high`.
+
 ## [0.3.2] - 2026-12-18
 
 ### Fixed

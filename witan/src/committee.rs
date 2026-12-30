@@ -502,15 +502,17 @@ impl CommitteeGroupState {
         }
     }
 
-    /// Current membership generation.
+    /// Network this committee group belongs to.
     pub fn network(&self) -> &str {
         &self.network
     }
 
+    /// Member id of the local committee member.
     pub fn local_member_id(&self) -> &str {
         &self.local_member_id
     }
 
+    /// Current membership generation.
     pub fn generation(&self) -> u64 {
         self.generation
     }
