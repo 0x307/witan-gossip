@@ -102,12 +102,6 @@ impl CommitteeMemberSecret {
         hash_custody_domain: &str,
         forbidden_external_pks: &[&[u8]],
     ) -> Result<Self, GossipError> {
-        let member_id = member_id.into();
-        if member_id.is_empty() {
-            return Err(GossipError::InvalidInput(
-                "committee member_id must not be empty".into(),
-            ));
-        }
         let dual_signer = DualSigner::generate_ml_dsa_65_shake_192f(
             rng,
             lattice_custody_domain,
@@ -117,6 +111,22 @@ impl CommitteeMemberSecret {
         let committee_kem_kp = MlKem768Keypair::generate(rng)
             .map_err(|e| GossipError::CryptoError(format!("committee ML-KEM-768 keygen: {e}")))?;
 
+        Self::from_keys(member_id, dual_signer, committee_kem_kp, forbidden_external_pks)
+    }
+
+    /// Load separately provisioned committee signing and encapsulation keys.
+    pub fn from_keys(
+        member_id: impl Into<String>,
+        dual_signer: DualSigner,
+        committee_kem_kp: MlKem768Keypair,
+        forbidden_external_pks: &[&[u8]],
+    ) -> Result<Self, GossipError> {
+        let member_id = member_id.into();
+        if member_id.is_empty() {
+            return Err(GossipError::InvalidInput(
+                "committee member_id must not be empty".into(),
+            ));
+        }
         let secret = Self {
             member_id,
             dual_signer,
@@ -493,6 +503,14 @@ impl CommitteeGroupState {
     }
 
     /// Current membership generation.
+    pub fn network(&self) -> &str {
+        &self.network
+    }
+
+    pub fn local_member_id(&self) -> &str {
+        &self.local_member_id
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

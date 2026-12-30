@@ -128,9 +128,9 @@ impl GossipEngine {
 
             // Client role: received finish ACK from server
             MessageKind::HandshakeFinishAck => {
-                let session =
-                    self.handshakes
-                        .process_finish_ack(peer_addr, bytes, now_ms)?;
+                let session = self
+                    .handshakes
+                    .process_finish_ack(peer_addr, bytes, now_ms)?;
                 self.complete_handshake(peer_addr, session);
                 Ok(None) // No response needed; handshake complete
             }
@@ -303,6 +303,21 @@ impl GossipEngine {
             .map_err(|e| GossipError::SerializationError(format!("JSON serialize: {e}")))
     }
 
+    /// Decode, verify, and decrement TTL for rebroadcast forwarding.
+    /// Returns `Ok(None)` if `ttl == 1` (final hop; deliver locally and do not forward).
+    pub fn prepare_forward_bytes(
+        &self,
+        bytes: &[u8],
+        now_ms: u64,
+    ) -> Result<Option<Vec<u8>>, GossipError> {
+        let env = decode_envelope(bytes)?;
+        verify_envelope(&env, &self.config, now_ms)?;
+        match crate::envelope::prepare_forward_envelope(&env)? {
+            Some(next) => Ok(Some(encode_envelope(&next)?)),
+            None => Ok(None),
+        }
+    }
+
     // ── API Responses ─────────────────────────────────────────────────────────
 
     /// Get JSON stats.
@@ -362,7 +377,10 @@ impl GossipEngine {
         let active_ids = self.dedup.active_ids();
         self.quorum.prune(&active_ids);
 
-        // 4. Mesh maintenance: graft if below low watermark
+        // 4. Mesh maintenance: drop inactive peers, graft below low watermark, prune above high watermark
+        self.mesh_peers
+            .retain(|addr| self.sessions.get(addr).is_some_and(|s| s.is_active));
+
         if self.mesh_needs_peers() {
             let candidates: Vec<String> = self
                 .sessions
@@ -370,9 +388,7 @@ impl GossipEngine {
                 .into_iter()
                 .map(|p| p.addr)
                 .filter(|a| !self.mesh_peers.contains(a))
-                .take(
-                    (self.config.mesh_n as usize).saturating_sub(self.mesh_peers.len()),
-                )
+                .take((self.config.mesh_n as usize).saturating_sub(self.mesh_peers.len()))
                 .collect();
 
             for addr in candidates {
@@ -380,6 +396,8 @@ impl GossipEngine {
                     self.mesh_peers.push(addr);
                 }
             }
+        } else if self.mesh_peers.len() > self.config.mesh_n_high as usize {
+            self.mesh_peers.truncate(self.config.mesh_n as usize);
         }
 
         // 5. Update stats
